@@ -17,16 +17,16 @@ Traditional application logging treats logging as an **immediate side effect**: 
 
 ### Unit of Work Concepts in `clog`
 
-| Concept | `canonical-logger` (`clog`) Mechanism | Behavior |
-| :--- | :--- | :--- |
-| **Open Unit of Work** | `ctx := clog.NewContext(ctx)` | Attaches a fresh, thread-safe `*FieldBag` to `ctx`. |
-| **Accumulate Context** | `clog.WithGroupFields(ctx, "orderService.checkout", ...)` | Enriches layer-owned namespaces in memory without premature emission. |
-| **Outcome Boundary** | `clog.Run(ctx, "checkout-order", func(ctx) error)` (and `RunValue`, `HTTPHandler`) | Derives `<event>-success` (`err == nil`) or `<event>-failure` (`err != nil` or panic) from the return value. |
-| **Failure Preservation** | `DefaultErrorFormatter` + `bag.Attrs()` | Populates the `"error"` group while keeping all prior `actor`, `request`, service, and DAO fields intact. |
-| **Sticky Failure** | Internal outcome state on `FieldBag` | Once a failure or `"error"` group is recorded, a later `nil` return cannot downgrade the unit of work to `-success`. |
-| **Nested Scope** | Nested `clog.Run` calls | Shares the same `FieldBag`; the outermost wrapper owns the event name. |
-| **Fork Child Unit of Work** | `clog.Go(ctx, name, fn)` | Starts a fresh `FieldBag` over `context.WithoutCancel` and snapshots the parent bag into a `"parent"` group. |
-| **Emit Wide Event** | `LoggerFromContext(ctx).LogAttrs(...)` | Flushes one canonical JSON log line when the middleware or task runner exits. |
+| Concept                     | `canonical-logger` (`clog`) Mechanism                                              | Behavior                                                                                                             |
+|:----------------------------|:-----------------------------------------------------------------------------------|:---------------------------------------------------------------------------------------------------------------------|
+| **Open Unit of Work**       | `ctx := clog.NewContext(ctx)`                                                      | Attaches a fresh, thread-safe `*FieldBag` to `ctx`.                                                                  |
+| **Accumulate Context**      | `clog.WithGroupFields(ctx, "orderService.checkout", ...)`                          | Enriches layer-owned namespaces in memory without premature emission.                                                |
+| **Outcome Boundary**        | `clog.Run(ctx, "checkout-order", func(ctx) error)` (and `RunValue`, `HTTPHandler`) | Derives `<event>-success` (`err == nil`) or `<event>-failure` (`err != nil` or panic) from the return value.         |
+| **Failure Preservation**    | `DefaultErrorFormatter` + `bag.Attrs()`                                            | Populates the `"error"` group while keeping all prior `actor`, `request`, service, and DAO fields intact.            |
+| **Sticky Failure**          | Internal outcome state on `FieldBag`                                               | Once a failure or `"error"` group is recorded, a later `nil` return cannot downgrade the unit of work to `-success`. |
+| **Nested Scope**            | Nested `clog.Run` calls                                                            | Shares the same `FieldBag`; the outermost wrapper owns the event name.                                               |
+| **Fork Child Unit of Work** | `clog.Go(ctx, name, fn)`                                                           | Starts a fresh `FieldBag` over `context.WithoutCancel` and snapshots the parent bag into a `"parent"` group.         |
+| **Emit Wide Event**         | `LoggerFromContext(ctx).LogAttrs(...)`                                             | Flushes one canonical JSON log line when the middleware or task runner exits.                                        |
 
 ### The 4-Phase Unit of Work Lifecycle
 
@@ -58,7 +58,8 @@ Traditional application logging treats logging as an **immediate side effect**: 
 
 ```text
 github.com/Shannor/canonical-logger (Pure Go Standard Library)
-├── clog.go                 # Extended log levels, SamplingHandler, SampleEvaluator, NewJSONHandler, GCPReplaceAttr
+├── clog.go                 # Extended log levels, NewJSONHandler, NewPrettyJSONHandler, GCPReplaceAttr
+├── sampling.go             # LevelSampler, SamplingHandler, SampleEvaluator
 ├── console_handler.go      # Colorized human-readable ConsoleHandler for local development
 ├── fieldbag.go             # Thread-safe FieldBag, ContextResolver port, WithField(s)/WithAttrs helpers
 ├── result.go               # Run, RunValue, HTTPHandler (return-value results & standalone flush), ErrorFormatter

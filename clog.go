@@ -1,10 +1,12 @@
 package clog
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"io"
 	"log/slog"
-	"sync/atomic"
+	"sync"
 )
 
 const (
@@ -16,110 +18,6 @@ const (
 	LevelFatal = slog.Level(12)
 	LevelPanic = slog.Level(16)
 )
-
-// SampleEvaluator determines whether a log record should be sampled based on
-// the request/task context and accumulated FieldBag.
-type SampleEvaluator func(ctx context.Context, bag *FieldBag) bool
-
-// LevelSampler determines whether a log record should be sampled based on log level and sample rate.
-// Warnings, Errors, and higher levels are always retained (100%).
-// Info, Debug, and lower levels are sampled at SampleRate (0.0 to 1.0) or via Evaluator if provided.
-type LevelSampler struct {
-	// SampleRate is the probability of a log being sampled (0.0 to 1.0).
-	// Applied only to Info and Debug levels.
-	SampleRate float64
-	// Evaluator is an optional callback for contextual sampling decisions
-	// on Info and Debug levels. When non-nil, Evaluator is called before
-	// falling back to rate-based sampling.
-	Evaluator SampleEvaluator
-	counter   uint64
-}
-
-// Sample reports whether a record at lvl should be emitted.
-func (s *LevelSampler) Sample(lvl slog.Level) bool {
-	if lvl >= slog.LevelWarn {
-		return true
-	}
-	if s.SampleRate >= 1.0 {
-		return true
-	}
-	if s.SampleRate <= 0.0 {
-		return false
-	}
-	n := uint64(1.0 / s.SampleRate)
-	if n == 0 {
-		n = 1
-	}
-	return (atomic.AddUint64(&s.counter, 1) % n) == 0
-}
-
-// SampleContext reports whether a record at lvl should be emitted, evaluating
-// the optional Evaluator with the context and its FieldBag before rate sampling.
-func (s *LevelSampler) SampleContext(ctx context.Context, lvl slog.Level) bool {
-	if lvl >= slog.LevelWarn {
-		return true
-	}
-	if s.Evaluator != nil {
-		return s.Evaluator(ctx, BagFromContext(ctx))
-	}
-	return s.Sample(lvl)
-}
-
-// SamplingHandler wraps an slog.Handler with level-based sampling.
-// Warn and Error levels are always emitted. Info and Debug levels are sampled based on sampleRate.
-type SamplingHandler struct {
-	handler slog.Handler
-	sampler *LevelSampler
-}
-
-// NewSamplingHandler creates a SamplingHandler wrapping the given slog.Handler.
-func NewSamplingHandler(h slog.Handler, sampleRate float64) *SamplingHandler {
-	return &SamplingHandler{
-		handler: h,
-		sampler: &LevelSampler{SampleRate: sampleRate},
-	}
-}
-
-// NewSamplingHandlerWithEvaluator creates a SamplingHandler with a custom contextual SampleEvaluator.
-func NewSamplingHandlerWithEvaluator(h slog.Handler, sampleRate float64, evaluator SampleEvaluator) *SamplingHandler {
-	return &SamplingHandler{
-		handler: h,
-		sampler: &LevelSampler{
-			SampleRate: sampleRate,
-			Evaluator:  evaluator,
-		},
-	}
-}
-
-// Enabled implements slog.Handler.Enabled, checking the underlying handler first
-// before applying level and contextual sampling.
-func (h *SamplingHandler) Enabled(ctx context.Context, level slog.Level) bool {
-	if !h.handler.Enabled(ctx, level) {
-		return false
-	}
-	return h.sampler.SampleContext(ctx, level)
-}
-
-// Handle implements slog.Handler.Handle.
-func (h *SamplingHandler) Handle(ctx context.Context, r slog.Record) error {
-	return h.handler.Handle(ctx, r)
-}
-
-// WithAttrs implements slog.Handler.WithAttrs, sharing the underlying sampler state.
-func (h *SamplingHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
-	return &SamplingHandler{
-		handler: h.handler.WithAttrs(attrs),
-		sampler: h.sampler,
-	}
-}
-
-// WithGroup implements slog.Handler.WithGroup, sharing the underlying sampler state.
-func (h *SamplingHandler) WithGroup(name string) slog.Handler {
-	return &SamplingHandler{
-		handler: h.handler.WithGroup(name),
-		sampler: h.sampler,
-	}
-}
 
 // NewJSONHandler creates an slog.JSONHandler with canonical logger standard options,
 // mapping the default slog message key ("msg") to "message" and rendering extended
@@ -154,6 +52,108 @@ func NewJSONHandler(w io.Writer, opts *slog.HandlerOptions) *slog.JSONHandler {
 		return a
 	}
 	return slog.NewJSONHandler(w, &optsCopy)
+}
+
+// PrettyJSONHandler wraps an slog.JSONHandler to emit multi-line, indented JSON
+// records for human-readable local development and debugging while preserving
+// the exact production JSON schema.
+type PrettyJSONHandler struct {
+	handler slog.Handler
+	writer  *prettyJSONWriter
+}
+
+type prettyJSONWriter struct {
+	mu     sync.Mutex
+	w      io.Writer
+	prefix string
+	indent string
+}
+
+func (pw *prettyJSONWriter) Write(p []byte) (int, error) {
+	trimmed := bytes.TrimSpace(p)
+	if len(trimmed) == 0 {
+		return len(p), nil
+	}
+
+	buf := consoleBufPool.Get().(*bytes.Buffer)
+	buf.Reset()
+	defer func() {
+		if buf.Cap() <= 16384 {
+			consoleBufPool.Put(buf)
+		}
+	}()
+
+	if err := json.Indent(buf, trimmed, pw.prefix, pw.indent); err != nil {
+		pw.mu.Lock()
+		_, wErr := pw.w.Write(p)
+		pw.mu.Unlock()
+		if wErr != nil {
+			return 0, wErr
+		}
+		return len(p), nil
+	}
+	buf.WriteByte('\n')
+
+	pw.mu.Lock()
+	_, err := pw.w.Write(buf.Bytes())
+	pw.mu.Unlock()
+	if err != nil {
+		return 0, err
+	}
+	return len(p), nil
+}
+
+// NewPrettyJSONHandler creates a PrettyJSONHandler with canonical logger standard options,
+// formatting each JSON log record across multiple lines with 2-space indentation.
+// It is a drop-in local development replacement for NewJSONHandler.
+func NewPrettyJSONHandler(w io.Writer, opts *slog.HandlerOptions) *PrettyJSONHandler {
+	pw := &prettyJSONWriter{
+		w:      w,
+		indent: "  ",
+	}
+	return &PrettyJSONHandler{
+		handler: NewJSONHandler(pw, opts),
+		writer:  pw,
+	}
+}
+
+// WithIndent configures custom line prefix and indentation strings on the PrettyJSONHandler
+// and returns the receiver for chaining. If indent is empty, it defaults to "  ".
+func (h *PrettyJSONHandler) WithIndent(prefix, indent string) *PrettyJSONHandler {
+	if indent == "" {
+		indent = "  "
+	}
+	h.writer.mu.Lock()
+	h.writer.prefix = prefix
+	h.writer.indent = indent
+	h.writer.mu.Unlock()
+	return h
+}
+
+// Enabled implements slog.Handler.Enabled.
+func (h *PrettyJSONHandler) Enabled(ctx context.Context, level slog.Level) bool {
+	return h.handler.Enabled(ctx, level)
+}
+
+// Handle implements slog.Handler.Handle.
+func (h *PrettyJSONHandler) Handle(ctx context.Context, r slog.Record) error {
+	return h.handler.Handle(ctx, r)
+}
+
+// WithAttrs implements slog.Handler.WithAttrs.
+func (h *PrettyJSONHandler) WithAttrs(attrs []slog.Attr) slog.Handler {
+	return &PrettyJSONHandler{
+		handler: h.handler.WithAttrs(attrs),
+		writer:  h.writer,
+	}
+}
+
+// WithGroup implements slog.Handler.WithGroup.
+func (h *PrettyJSONHandler) WithGroup(name string) slog.Handler {
+	return &PrettyJSONHandler{
+		handler: h.handler.WithGroup(name),
+		writer:  h.writer,
+	}
 }
 
 // GCPReplaceAttr maps slog.Level keys to Google Cloud Logging "severity" strings

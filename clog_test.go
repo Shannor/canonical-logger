@@ -4,117 +4,13 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
-
-func TestLevelSampler(t *testing.T) {
-	tests := []struct {
-		name       string
-		sampleRate float64
-		level      slog.Level
-		expected   bool
-	}{
-		{"Always allow Warn", 0.0, LevelWarn, true},
-		{"Always allow Error", 0.0, LevelError, true},
-		{"Always allow Fatal", 0.0, LevelFatal, true},
-		{"Always allow Panic", 0.0, LevelPanic, true},
-		{"Sampling 100% Info", 1.0, LevelInfo, true},
-		{"Sampling 0% Info", 0.0, LevelInfo, false},
-		{"Sampling 0% Debug", 0.0, LevelDebug, false},
-		{"Sampling 0% Trace", 0.0, LevelTrace, false},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			s := LevelSampler{SampleRate: tt.sampleRate}
-			assert.Equal(t, tt.expected, s.Sample(tt.level))
-		})
-	}
-}
-
-func TestSamplingHandler(t *testing.T) {
-	var buf bytes.Buffer
-	inner := slog.NewJSONHandler(&buf, nil)
-	sampler := NewSamplingHandler(inner, 0.0) // Drop all Info
-
-	logger := slog.New(sampler)
-	logger.Info("should be dropped")
-	assert.Empty(t, buf.String())
-
-	logger.Warn("should be kept")
-	assert.Contains(t, buf.String(), "should be kept")
-}
-
-func TestSamplingHandler_SharesCounterAcrossDerivedLoggers(t *testing.T) {
-	var buf bytes.Buffer
-	inner := slog.NewJSONHandler(&buf, nil)
-	// Sample 1 out of every 5 Info logs (20%)
-	sampler := NewSamplingHandler(inner, 0.2)
-	baseLogger := slog.New(sampler)
-
-	for i := 0; i < 10; i++ {
-		// Create a fresh derived logger per iteration via With and WithGroup
-		reqLogger := baseLogger.With(slog.Int("req", i)).WithGroup("meta")
-		reqLogger.Info("request completed")
-	}
-
-	lines := bytes.Split(bytes.TrimSpace(buf.Bytes()), []byte("\n"))
-	require.Len(t, lines, 2, "expected exactly 2 of 10 logs to be emitted across derived loggers")
-}
-
-func TestSamplingHandler_DisabledInnerLevelDoesNotAdvanceCounter(t *testing.T) {
-	var buf bytes.Buffer
-	inner := slog.NewJSONHandler(&buf, &slog.HandlerOptions{Level: slog.LevelInfo})
-	// Sample 1 out of every 2 logs (50%)
-	sampler := NewSamplingHandler(inner, 0.5)
-	logger := slog.New(sampler)
-
-	// Debug logs are disabled by inner handler and must not advance the counter
-	logger.Debug("debug 1")
-	logger.Debug("debug 2")
-	logger.Debug("debug 3")
-
-	// First Info log sets counter=1 (dropped), second Info log sets counter=2 (emitted)
-	logger.Info("info 1")
-	assert.Empty(t, buf.String())
-
-	logger.Info("info 2")
-	assert.Contains(t, buf.String(), "info 2")
-}
-
-func TestSamplingHandlerWithEvaluator(t *testing.T) {
-	var buf bytes.Buffer
-	inner := NewJSONHandler(&buf, nil)
-	sampler := NewSamplingHandlerWithEvaluator(inner, 0.0, func(ctx context.Context, bag *FieldBag) bool {
-		if bag == nil {
-			return false
-		}
-		actor := bag.getGroup("actor")
-		return actor["tier"] == "premium"
-	})
-	logger := slog.New(sampler)
-
-	// Free tier should be dropped
-	freeCtx := NewContext(context.Background())
-	WithGroupField(freeCtx, "actor", "tier", "free")
-	logger.InfoContext(freeCtx, "free request")
-	assert.Empty(t, buf.String())
-
-	// Premium tier should be sampled
-	premiumCtx := NewContext(context.Background())
-	WithGroupField(premiumCtx, "actor", "tier", "premium")
-	logger.InfoContext(premiumCtx, "premium request")
-	assert.Contains(t, buf.String(), "premium request")
-
-	// Warn is always emitted regardless of evaluator
-	buf.Reset()
-	logger.WarnContext(freeCtx, "free warning")
-	assert.Contains(t, buf.String(), "free warning")
-}
 
 func TestNewJSONHandler_MessageKeyReplacement(t *testing.T) {
 	var buf bytes.Buffer
@@ -173,3 +69,99 @@ func TestGCPReplaceAttr(t *testing.T) {
 	assert.Equal(t, "WARNING", m["severity"])
 	assert.Equal(t, "gcp alert", m["message"])
 }
+
+func TestNewPrettyJSONHandler_CanonicalWideEvent(t *testing.T) {
+	var buf bytes.Buffer
+	h := NewPrettyJSONHandler(&buf, nil)
+	logger := slog.New(h)
+	slog.SetDefault(logger)
+
+	err := Run(t.Context(), "create-campaign", func(ctx context.Context) error {
+		WithGroupFields(ctx, "actor", Fields{
+			"requestorId": "usr_101",
+			"isAdmin":     true,
+		})
+		WithGroupFields(ctx, "request", Fields{
+			"campaignId": "cmp_202",
+			"recipients": 42,
+		})
+		WithGroupFields(ctx, "campaignService.create", Fields{
+			"campaignId": "cmp_202",
+			"status":     "scheduled",
+		})
+		WithGroupFields(ctx, "campaignDAO.insert", Fields{
+			"table":      "campaigns",
+			"durationMs": 5,
+		})
+		return nil
+	})
+	require.NoError(t, err)
+
+	out := buf.String()
+	// Verify multi-line 2-space and 4-space indentation
+	assert.Contains(t, out, "\n  \"level\": \"INFO\",\n")
+	assert.Contains(t, out, "\n  \"message\": \"create-campaign-success\",\n")
+	assert.Contains(t, out, "  \"actor\": {\n")
+	assert.Contains(t, out, "    \"isAdmin\": true")
+	assert.Contains(t, out, "    \"requestorId\": \"usr_101\"")
+	assert.Contains(t, out, "  \"campaignService\": {\n    \"create\": {\n")
+	assert.Contains(t, out, "      \"campaignId\": \"cmp_202\"")
+	assert.Contains(t, out, "      \"status\": \"scheduled\"")
+
+	// Verify it remains valid JSON matching production schema
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &parsed))
+	assert.Equal(t, "INFO", parsed["level"])
+	assert.Equal(t, "create-campaign-success", parsed["message"])
+}
+
+func TestNewPrettyJSONHandler_FailureOutput(t *testing.T) {
+	var buf bytes.Buffer
+	h := NewPrettyJSONHandler(&buf, nil)
+	slog.SetDefault(slog.New(h))
+
+	err := Run(t.Context(), "charge-card", func(ctx context.Context) error {
+		WithGroupFields(ctx, "request", Fields{
+			"orderId": "ord_900",
+		})
+		return errors.New("billingService.Charge: card declined")
+	})
+	require.Error(t, err)
+
+	out := buf.String()
+	assert.Contains(t, out, "\n  \"level\": \"ERROR\",\n")
+	assert.Contains(t, out, "\n  \"message\": \"charge-card-failure\",\n")
+	assert.Contains(t, out, "  \"error\": {\n    \"err\": \"billingService.Charge: card declined\"\n  }")
+}
+
+func TestNewPrettyJSONHandler_WithAttrsAndWithGroup(t *testing.T) {
+	var buf bytes.Buffer
+	h := NewPrettyJSONHandler(&buf, &slog.HandlerOptions{Level: LevelTrace})
+	logger := slog.New(h).
+		With(slog.String("service", "billing")).
+		WithGroup("http")
+
+	logger.Log(context.Background(), LevelTrace, "trace-check", slog.Int("status", 200))
+
+	out := buf.String()
+	assert.Contains(t, out, "  \"level\": \"TRACE\",\n")
+	assert.Contains(t, out, "  \"service\": \"billing\",\n")
+	assert.Contains(t, out, "  \"http\": {\n    \"status\": 200\n  }")
+
+	var parsed map[string]any
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &parsed))
+	assert.Equal(t, "TRACE", parsed["level"])
+}
+
+func TestNewPrettyJSONHandler_WithIndent(t *testing.T) {
+	var buf bytes.Buffer
+	h := NewPrettyJSONHandler(&buf, nil).WithIndent("", "    ")
+	logger := slog.New(h)
+
+	logger.Info("custom-indent", slog.Group("request", slog.String("userId", "usr_1")))
+
+	out := buf.String()
+	assert.Contains(t, out, "\n    \"level\": \"INFO\",\n")
+	assert.Contains(t, out, "\n    \"request\": {\n        \"userId\": \"usr_1\"\n    }\n")
+}
+

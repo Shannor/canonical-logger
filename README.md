@@ -28,7 +28,7 @@ For AI agents and automated coding workflows, see [AGENTS.md](AGENTS.md) for str
   - `clog.RunFunc`: Wraps a `func(ctx) error` into a zero-argument `func()` for cron schedulers and callbacks.
 - **Adaptive & Contextual Level Sampling**: `NewSamplingHandler` and `NewSamplingHandlerWithEvaluator` guarantee 100% capture of Warnings, Errors, Fatal, and Panics while sampling high-volume Info/Debug/Trace traffic by rate or custom context predicates.
 - **Local Dev Console & Cloud Logging Ready**:
-  - `NewConsoleHandler` for colorized, human-readable local terminal output.
+  - `NewConsoleHandler` and `NewPrettyJSONHandler` for human-readable or indented JSON local terminal output.
   - `NewJSONHandler` and `GCPReplaceAttr` in core for zero-dependency structured JSON.
 
 ---
@@ -445,16 +445,23 @@ clog.WithField(ctx, "customer", customer)
 
 ## Handlers, Extended Levels & Sampling
 
-### Local Development Console Handler (`NewConsoleHandler`)
+### Local Development Handlers (`NewConsoleHandler` & `NewPrettyJSONHandler`)
 
-For local development, use `NewConsoleHandler` to print clean, colorized, human-readable canonical log lines instead of raw JSON blobs:
+For local development, use `NewConsoleHandler` to print clean, colorized, single-line canonical log output, or `NewPrettyJSONHandler` to print multi-line indented JSON matching the exact production schema:
 
 ```go
-handler := clog.NewConsoleHandler(os.Stdout, &clog.ConsoleHandlerOptions{
+// Compact colorized key=value output
+consoleHandler := clog.NewConsoleHandler(os.Stdout, &clog.ConsoleHandlerOptions{
     Level:   clog.LevelDebug,
     NoColor: false,
 })
-slog.SetDefault(slog.New(handler))
+slog.SetDefault(slog.New(consoleHandler))
+
+// Multi-line pretty-printed JSON output (drop-in replacement for NewJSONHandler)
+prettyJSONHandler := clog.NewPrettyJSONHandler(os.Stdout, &slog.HandlerOptions{
+    Level: clog.LevelDebug,
+})
+slog.SetDefault(slog.New(prettyJSONHandler))
 ```
 
 ### Extended Log Levels

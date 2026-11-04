@@ -102,7 +102,7 @@ func (b *FieldBag) ensurePath(path string) Groups {
 
 	current := b.groups
 	rest := path
-	for depth := 0; depth < maxGroupDepth; depth++ {
+	for range maxGroupDepth {
 		part, after, found := strings.Cut(rest, ".")
 		if part != "" {
 			if existing, ok := current[part]; ok {

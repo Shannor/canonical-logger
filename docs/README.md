@@ -13,10 +13,10 @@ This directory contains architectural documentation, adapter authoring guides, a
 
 ## Architecture Decision Records
 
-| ID | Title | Status | Date |
-| :--- | :--- | :--- | :--- |
-| [ADR-0001](./adr/0001-zero-dependency-core-and-userland-adapters.md) | Zero-Dependency Standard Library Core & Userland Adapter Recipes | Accepted | 2026-10-17 |
-| [ADR-0002](./adr/0002-return-value-result-flow.md) | Return-Value Result Flow & Unit-of-Work Semantics (Remove `SetResult` / `DeferResult`) | Accepted | 2026-10-17 |
+| ID                                                                   | Title                                                                                  | Status   | Date       |
+|:---------------------------------------------------------------------|:---------------------------------------------------------------------------------------|:---------|:-----------|
+| [ADR-0001](./adr/0001-zero-dependency-core-and-userland-adapters.md) | Zero-Dependency Standard Library Core & Userland Adapter Recipes                       | Accepted | 2026-10-17 |
+| [ADR-0002](./adr/0002-return-value-result-flow.md)                   | Return-Value Result Flow & Unit-of-Work Semantics (Remove `SetResult` / `DeferResult`) | Accepted | 2026-10-17 |
 
 ---
 
