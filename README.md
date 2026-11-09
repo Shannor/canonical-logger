@@ -26,9 +26,9 @@ For AI agents and automated coding workflows, see [AGENTS.md](AGENTS.md) for str
   - `clog.Go`: Spawns detached goroutines with panic recovery, independent log sessions, logger propagation, and parent `FieldBag` correlation.
   - `clog.Run`: Synchronous unit-of-work boundary with automatic `FieldBag` creation and line emission when no middleware is active.
   - `clog.RunFunc`: Wraps a `func(ctx) error` into a zero-argument `func()` for cron schedulers and callbacks.
-- **Adaptive & Contextual Level Sampling**: `NewSamplingHandler` and `NewSamplingHandlerWithEvaluator` guarantee 100% capture of Warnings, Errors, Fatal, and Panics while sampling high-volume Info/Debug/Trace traffic by rate or custom context predicates.
+- **Representative & Contextual Sampling**: `NewSamplingHandler` and `NewSamplingHandlerWithEvaluator` sample logs uniformly across all levels by rate (for a statistically representative sample) or via custom context predicates.
 - **Local Dev Console & Cloud Logging Ready**:
-  - `NewConsoleHandler` and `NewPrettyJSONHandler` for human-readable or indented JSON local terminal output.
+  - `NewConsoleHandler`, `NewTreeHandler`, and `NewPrettyJSONHandler` for single-line, colorized tree, or indented JSON local terminal output.
   - `NewJSONHandler` and `GCPReplaceAttr` in core for zero-dependency structured JSON.
 
 ---
@@ -68,11 +68,13 @@ Instead, choose the right tool based on whether you are inside a **Unit of Work*
 | **2. One-off synchronous operation** | Running DB migrations at startup, seeding data, or executing a CLI command | **Use `clog.Run(ctx, "run-migrations", func(ctx) error { ... })`.** Opens a `FieldBag` and emits one self-contained wide event with `latency`, `-success` / `-failure`, and any fields enriched by downstream DAOs/services. |
 | **3. Inside an active request or task** | `"cache miss"`, `"rate limit near threshold"`, `"retrying provider"` | **Do not emit a separate log line.** Enrich the active Unit of Work via `clog.WithGroupField(ctx, "billingService.charge", "cacheHit", false)` (or add a `"warning"` field to escalate the wide event to `WARN`). |
 
-### Layer Ownership
+### Layer Ownership (Recommended Convention for CRUD Backends)
 
-Canonical logging relies on a clear separation of concerns across application layers. Each layer has specific responsibilities for what it enriches:
+Canonical logging works best when each layer in your application enriches its own namespace rather than overwriting another layer's fields.
 
-| Layer | Functions Permitted | Group Name | Purpose & Invariants |
+For standard CRUD backend applications (Middleware -> Handler -> Service -> DAO), we recommend the following layer ownership pattern. However, **`clog` does not enforce fixed layer names**—you can organize and name groups to match any architecture (hexagonal ports/adapters, domain workflows, workers, GraphQL resolvers, etc.) as long as dot-separated group paths do not exceed **3 levels of nesting** (e.g. `domain.billing.charge`):
+
+| Layer | Functions Permitted | Recommended Group Name | Purpose & Invariants |
 | --- | --- | --- | --- |
 | **Middleware** | Custom HTTP / router / RPC / Auth middlewares ([`docs/adapters/`](docs/adapters/README.md)) | `actor` / root | Emits transport root fields (`status`, `method`, `path`, `ip`, `latency`, `user-agent`, `traceId`, `spanId`) and identity context (`actor`). |
 | **Boundary (API / Webhooks)** | `HTTPHandler()`, `Run()`, `RunValue()`, `WithGroupFields()`, `WithGroupAttrs()` | `request` | Owns the canonical event name (`-success` / `-failure`), adds request input parameters & query filters (`request`). |
@@ -84,15 +86,17 @@ Canonical logging relies on a clear separation of concerns across application la
 
 ## Field & Group Naming Conventions
 
-Structured log engines (such as GCP Cloud Logging, Datadog, and Elasticsearch) query nested JSON via path expressions like `jsonPayload.<group>.<field>`. Consistent naming is critical.
+Structured log engines (such as GCP Cloud Logging, Datadog, and Elasticsearch) query nested JSON via path expressions like `jsonPayload.<group>.<field>`. Consistent naming within a codebase is critical.
 
-### Group Naming Rules
+### Group Naming Guidelines
 
-- **Middleware**: Group MUST be `actor` (e.g. `requestorId`, `isAdmin`, `targetId`).
-- **API Handlers**: Group MUST be `request` (e.g. `orderId`, `limit`, `offset`, `filters`).
-- **Service Layer**: Group MUST follow `<serviceName>.<methodName>` (e.g. `orderService.checkout`, `paymentService.charge`).
-- **DAO / DB Layer**: Group MUST follow `<daoName>.<methodName>` or `db.<methodName>` (e.g. `orderDAO.getByID`, `db.queryOrders`).
-- **Error Group**: Group MUST be `error`. Populated **automatically** when a `Run`-based wrapper returns an error.
+The following group names are recommended for typical CRUD services, though you may define any custom group hierarchy up to **3 levels deep** (dot-separated, e.g. `"level1.level2.level3"`):
+
+- **Middleware**: `actor` (e.g. `requestorId`, `isAdmin`, `targetId`).
+- **API Handlers**: `request` (e.g. `orderId`, `limit`, `offset`, `filters`).
+- **Service Layer**: `<serviceName>.<methodName>` (e.g. `orderService.checkout`, `paymentService.charge`).
+- **DAO / DB Layer**: `<daoName>.<methodName>` or `db.<methodName>` (e.g. `orderDAO.getByID`, `db.queryOrders`).
+- **Error Group (Reserved)**: `error` is populated **automatically** when a `Run`-based boundary wrapper returns an error. Inner layers should return standard Go errors rather than writing to `"error"` directly.
 
 ### Field Naming Rules
 
@@ -445,19 +449,26 @@ clog.WithField(ctx, "customer", customer)
 
 ## Handlers, Extended Levels & Sampling
 
-### Local Development Handlers (`NewConsoleHandler` & `NewPrettyJSONHandler`)
+### Local Development Handlers (`NewConsoleHandler`, `NewTreeHandler`, & `NewPrettyJSONHandler`)
 
-For local development, use `NewConsoleHandler` to print clean, colorized, single-line canonical log output, or `NewPrettyJSONHandler` to print multi-line indented JSON matching the exact production schema:
+For local development, choose between three human-readable formats depending on your preference:
 
 ```go
-// Compact colorized key=value output
+// 1. Colorized hierarchical tree view (├─ / └─) per Unit of Work
+treeHandler := clog.NewTreeHandler(os.Stdout, &clog.ConsoleHandlerOptions{
+    Level:   clog.LevelDebug,
+    NoColor: false,
+})
+slog.SetDefault(slog.New(treeHandler))
+
+// 2. Compact single-line colorized key=value output
 consoleHandler := clog.NewConsoleHandler(os.Stdout, &clog.ConsoleHandlerOptions{
     Level:   clog.LevelDebug,
     NoColor: false,
 })
 slog.SetDefault(slog.New(consoleHandler))
 
-// Multi-line pretty-printed JSON output (drop-in replacement for NewJSONHandler)
+// 3. Multi-line pretty-printed JSON output (drop-in replacement for NewJSONHandler)
 prettyJSONHandler := clog.NewPrettyJSONHandler(os.Stdout, &slog.HandlerOptions{
     Level: clog.LevelDebug,
 })
@@ -471,9 +482,9 @@ In addition to standard `slog` levels (`LevelDebug`, `LevelInfo`, `LevelWarn`, `
 - `clog.LevelFatal` (`"FATAL"`)
 - `clog.LevelPanic` (`"PANIC"`)
 
-### Adaptive & Contextual Level Sampling
+### Representative & Contextual Sampling
 
-Use `NewSamplingHandler` or `NewSamplingHandlerWithEvaluator` to wrap any `slog.Handler`. Warnings, Errors, Fatal, and Panics are **always retained at 100%**, while Info/Debug/Trace logs are sampled by rate or a contextual `SampleEvaluator`:
+Use `NewSamplingHandler` or `NewSamplingHandlerWithEvaluator` to wrap any `slog.Handler`. Rate-based sampling applies **uniformly across all log levels** so sampled logs remain a true statistically representative sample of traffic, or you can supply a custom `SampleEvaluator`:
 
 ```go
 baseHandler := clog.NewJSONHandler(os.Stdout, nil)
@@ -527,6 +538,56 @@ Wraps a `func(ctx context.Context) error` into a `func()` for cron schedulers (s
 ```go
 c := cron.New()
 c.AddFunc("@hourly", clog.RunFunc("sync-subscriptions", syncService.Sync))
+```
+
+---
+
+## Logging Loops & Batch Operations (`LoopRollup` vs. `LoopEmit`)
+
+Calling `clog.WithGroupFields` directly inside a `for` loop overwrites the same group keys on every iteration, leaving only the last item's fields in the `FieldBag`. Conversely, attaching $N$ full child `FieldBag`s onto a parent wide event for a large batch risks exceeding log payload limits (e.g. 256 KB in GCP Cloud Logging).
+
+`clog` provides two explicit loop helpers so you can choose the right strategy at the call site:
+
+| Helper | When to Use | What It Emits |
+| :--- | :--- | :--- |
+| **`clog.LoopRollup` / `clog.LoopRollupWithOptions`** | **Single Wide Event (Default for Batch Endpoints & Sync Jobs)**: When iterating over 10–10,000+ items inside a request or job and you want **one** canonical log line with $O(1)$ bounded size. | Discards successful iteration `FieldBag`s immediately, rolls up aggregate counters (`total`, `succeeded`, `failed`, `totalDurationMs`, `maxDurationMs`) onto the parent `FieldBag`, and retains full child `FieldBag` snapshots **only for failed iterations** under `failures` (capped at `MaxFailures`, default `10`). |
+| **`clog.LoopEmit` / `clog.LoopEmitWithOptions`** | **Per-Item Canonical Stream (Fan-Out / Webhooks / Sampled Streams)**: When each item is an independent sub-unit of work that needs its own searchable canonical log line (often paired with `NewSamplingHandler`). | Immediately flushes a correlated canonical log line per iteration (with root `index` and a `"parent"` group snapshot) and records lightweight summary counts (`total`, `succeeded`, `failed`, `totalDurationMs`, `maxDurationMs`) on the parent `FieldBag`. |
+
+### 1. `clog.LoopRollup`: Bounded $O(1)$ Summary + Capped Failure Snapshots
+
+Use `LoopRollup` (or `LoopRollupWithOptions`) when you want the entire loop summarized inside the parent Unit of Work without losing the diagnostic fields of the specific items that failed:
+
+```go
+func (s catalogService) SyncBatch(ctx context.Context, itemIDs []string) error {
+    return clog.LoopRollupWithOptions(ctx, "catalogService.syncItem", itemIDs, clog.LoopOptions{
+        MaxFailures: 5,     // Retain full FieldBag snapshots for at most 5 failed items (default: 10)
+        StopOnError: false, // Continue processing remaining items on error (returns errors.Join)
+    }, func(iterCtx context.Context, i int, itemID string) error {
+        // iterCtx has an isolated child FieldBag; fields never collide across iterations
+        clog.WithGroupField(iterCtx, "item", "itemId", itemID)
+
+        if err := s.dao.UpsertItem(iterCtx, itemID); err != nil {
+            return fmt.Errorf("catalogService.SyncBatch: %w", err)
+        }
+        return nil
+    })
+}
+```
+
+### 2. `clog.LoopEmit`: Independent Correlated Child Lines (with Representative Sampling)
+
+Use `LoopEmit` (or `LoopEmitWithOptions`) when each iteration should emit its own canonical log line correlated to the parent Unit of Work. When paired with `NewSamplingHandler`, iterations are sampled uniformly across all levels via stratified random window sampling, and whenever any child iteration is sampled, the enclosing parent `Run` is guaranteed to be emitted as well:
+
+```go
+func (s webhookService) DispatchAll(ctx context.Context, deliveries []Delivery) error {
+    return clog.LoopEmit(ctx, "send-webhook", deliveries, func(iterCtx context.Context, i int, d Delivery) error {
+        clog.WithGroupFields(iterCtx, "request", clog.Fields{
+            "deliveryId": d.ID,
+            "targetId":   d.TargetID,
+        })
+        return s.client.Post(iterCtx, d)
+    })
+}
 ```
 
 ---

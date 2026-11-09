@@ -29,9 +29,11 @@ Rather than scattering multiple `log.Info()` or `log.Debug()` side effects acros
 
 ## 2. Layer Responsibilities & Group Ownership
 
-Every layer in the application has strict boundaries regarding what it may and may not touch in the `FieldBag`:
+Every layer in the application has boundaries regarding what it may and may not touch in the `FieldBag`.
 
-| Layer | Functions Permitted | Group Name | Responsibilities |
+The table below shows the **recommended convention for standard CRUD backend applications** (Middleware -> Handler -> Service -> DAO). However, `clog` does not enforce fixed layer names—projects may define any custom group hierarchy to match their architecture (hexagonal ports/adapters, domain workflows, event pipelines, GraphQL resolvers, etc.) as long as dot-separated group paths do not exceed **3 levels of nesting** (e.g. `domain.billing.charge`):
+
+| Layer | Functions Permitted | Recommended Group Name | Responsibilities |
 | --- | --- | --- | --- |
 | **Middleware** | Custom HTTP / router / trace / Auth middlewares ([`docs/adapters/`](docs/adapters/README.md)) | `actor` / root fields | Emits root HTTP metadata (`status`, `method`, `path`, `ip`, `latency`, `user-agent`, `traceId`, `spanId`) and identity context (`actor`). |
 | **Boundary (API / Webhook Handlers)** | `HTTPHandler()`, `Run()`, `RunValue()`, `WithGroupFields()`, `WithGroupAttrs()` | `request` | Owns the event name (`-success` / `-failure`), captures request payload metadata and query filters (`request`). |
@@ -43,15 +45,15 @@ Every layer in the application has strict boundaries regarding what it may and m
 
 ## 3. Group & Field Naming Conventions
 
-### Group Naming Rules
+### Group Naming Guidelines
 
-Groups are emitted as nested JSON objects in the canonical log line. Group names MUST follow these conventions:
+Groups are emitted as nested JSON objects in the canonical log line. The following group names are recommended for standard CRUD backend applications, though any project-specific group hierarchy up to **3 levels deep** (dot-separated, e.g. `"level1.level2.level3"`) is supported:
 
-- **Middleware**: Group MUST be `actor` (e.g. `requestorId`, `isAdmin`, `targetId`).
-- **API Handler**: Group MUST be `request` (e.g. `campaignId`, `limit`, `offset`, `filters`).
-- **Service Layer**: Group MUST follow `<serviceName>.<methodName>` (e.g. `campaignService.create`, `billingService.chargeCard`).
-- **DAO / DB Layer**: Group MUST follow `<daoName>.<methodName>` or `db.<methodName>` (e.g. `campaignDAO.getByID`, `db.queryAttendees`).
-- **Error Group**: Group MUST be `error`. Populated **automatically** when a `Run`-based wrapper returns an error.
+- **Middleware**: `actor` (e.g. `requestorId`, `isAdmin`, `targetId`).
+- **API Handler**: `request` (e.g. `campaignId`, `limit`, `offset`, `filters`).
+- **Service Layer**: `<serviceName>.<methodName>` (e.g. `campaignService.create`, `billingService.chargeCard`).
+- **DAO / DB Layer**: `<daoName>.<methodName>` or `db.<methodName>` (e.g. `campaignDAO.getByID`, `db.queryAttendees`).
+- **Error Group (Reserved)**: Group MUST be `error`. Populated **automatically** when a `Run`-based wrapper returns an error.
 
 ### Field Naming & Formatting Rules
 
@@ -240,6 +242,29 @@ func RegisterCronJobs(c *cron.Cron, svc CampaignService) {
 }
 ```
 
+### 6. Loops & Batch Operations (`clog.LoopRollup` vs. `clog.LoopEmit`)
+
+Never call `clog.WithGroupFields(ctx, ...)` directly on the parent `ctx` inside a `for` loop, as each iteration will overwrite the previous iteration's keys. Instead, choose between `clog.LoopRollup` and `clog.LoopEmit`:
+
+- **Use `clog.LoopRollup` (or `clog.LoopRollupWithOptions`)** when you want **one** canonical log line for the entire request/job with $O(1)$ bounded payload size. Each iteration runs with an isolated `iterCtx`; successful iterations are rolled into summary counters (`total`, `succeeded`, `failed`, `totalDurationMs`, `maxDurationMs`) and full child `FieldBag` snapshots are retained **only for failed iterations** under `failures` (up to `MaxFailures`, default `10`):
+  ```go
+  func (s campaignService) SendBatch(ctx context.Context, recipientIDs []string) error {
+      return clog.LoopRollup(ctx, "campaignService.sendRecipient", recipientIDs, func(iterCtx context.Context, i int, recipientID string) error {
+          clog.WithGroupField(iterCtx, "recipient", "recipientId", recipientID)
+          return s.provider.Send(iterCtx, recipientID)
+      })
+  }
+  ```
+- **Use `clog.LoopEmit` (or `clog.LoopEmitWithOptions`)** when each iteration represents a distinct sub-unit of work that should emit its own correlated canonical log line (with root `index` and a `"parent"` group snapshot), optionally paired with `clog.NewSamplingHandler` for uniform representative sampling:
+  ```go
+  func (s webhookService) DispatchBatch(ctx context.Context, webhookIDs []string) error {
+      return clog.LoopEmit(ctx, "dispatch-webhook-item", webhookIDs, func(iterCtx context.Context, i int, webhookID string) error {
+          clog.WithGroupField(iterCtx, "request", "webhookId", webhookID)
+          return s.deliver(iterCtx, webhookID)
+      })
+  }
+  ```
+
 ---
 
 ## 6. Pre-Commit & Review Checklist for Agents
@@ -250,10 +275,9 @@ Before completing any task that modifies or adds logging code, verify the follow
 - [ ] **Return-Value Results**: Every error path inside a wrapper `return`s the error. No error path writes a failure response and then returns `nil`.
 - [ ] **No Ad-Hoc `slog` Calls in Request/Task Paths**: Handlers, services, and DAOs do NOT call `slog.Info`, `slog.Warn`, or `slog.Error` during a Unit of Work; `slog.*` is reserved for process lifecycle events (`main()` startup/shutdown).
 - [ ] **No Error Grouping in Inner Layers**: Services and DAOs do NOT call `clog.WithGroupFields(ctx, "error", ...)`. They return wrapped Go errors.
-- [ ] **Group Naming Rules**:
-  - API layer uses `"request"`.
-  - Service methods use `"<serviceName>.<methodName>"`.
-  - DAO methods use `"<daoName>.<methodName>"` or `"db.<methodName>"`.
+- [ ] **Group Naming & Depth**:
+  - Group paths do not exceed 3 dot-separated levels (e.g. `level1.level2.level3`).
+  - For standard CRUD backends (unless project conventions specify otherwise): API layer uses `"request"`, service methods use `"<serviceName>.<methodName>"`, and DAO methods use `"<daoName>.<methodName>"` or `"db.<methodName>"`.
 - [ ] **Map Key Formatting**:
   - All keys are `camelCase`.
   - Entity IDs use the `Id` suffix string (e.g. `"campaignId"`, `"userId"`).

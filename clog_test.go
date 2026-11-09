@@ -70,9 +70,35 @@ func TestGCPReplaceAttr(t *testing.T) {
 	assert.Equal(t, "gcp alert", m["message"])
 }
 
-func TestNewPrettyJSONHandler_CanonicalWideEvent(t *testing.T) {
+func TestNewPrettyJSONHandler_ColorByDefault(t *testing.T) {
 	var buf bytes.Buffer
 	h := NewPrettyJSONHandler(&buf, nil)
+	slog.SetDefault(slog.New(h))
+
+	err := Run(t.Context(), "charge-card", func(ctx context.Context) error {
+		WithGroupFields(ctx, "request", Fields{
+			"orderId":  "ord_900",
+			"amountCt": 2500,
+			"isRetry":  true,
+		})
+		return errors.New("billingService.Charge: card declined")
+	})
+	require.Error(t, err)
+
+	out := buf.String()
+	// Keys colored in cyan, ERROR level in bold red, error group in bold red, numbers in magenta, booleans in yellow
+	assert.Contains(t, out, ansiCyan+`"level"`+ansiReset)
+	assert.Contains(t, out, ansiBold+ansiRed+`"ERROR"`+ansiReset)
+	assert.Contains(t, out, ansiBold+`"charge-card-failure"`+ansiReset)
+	assert.Contains(t, out, ansiBold+ansiRed+`"error"`+ansiReset)
+	assert.Contains(t, out, ansiRed+`"billingService.Charge: card declined"`+ansiReset)
+	assert.Contains(t, out, ansiMagenta+`2500`+ansiReset)
+	assert.Contains(t, out, ansiYellow+`true`+ansiReset)
+}
+
+func TestNewPrettyJSONHandler_CanonicalWideEvent(t *testing.T) {
+	var buf bytes.Buffer
+	h := NewPrettyJSONHandler(&buf, nil).WithNoColor(true)
 	logger := slog.New(h)
 	slog.SetDefault(logger)
 
@@ -117,7 +143,7 @@ func TestNewPrettyJSONHandler_CanonicalWideEvent(t *testing.T) {
 
 func TestNewPrettyJSONHandler_FailureOutput(t *testing.T) {
 	var buf bytes.Buffer
-	h := NewPrettyJSONHandler(&buf, nil)
+	h := NewPrettyJSONHandler(&buf, nil).WithNoColor(true)
 	slog.SetDefault(slog.New(h))
 
 	err := Run(t.Context(), "charge-card", func(ctx context.Context) error {
@@ -136,12 +162,12 @@ func TestNewPrettyJSONHandler_FailureOutput(t *testing.T) {
 
 func TestNewPrettyJSONHandler_WithAttrsAndWithGroup(t *testing.T) {
 	var buf bytes.Buffer
-	h := NewPrettyJSONHandler(&buf, &slog.HandlerOptions{Level: LevelTrace})
+	h := NewPrettyJSONHandler(&buf, &slog.HandlerOptions{Level: LevelTrace}).WithNoColor(true)
 	logger := slog.New(h).
 		With(slog.String("service", "billing")).
 		WithGroup("http")
 
-	logger.Log(context.Background(), LevelTrace, "trace-check", slog.Int("status", 200))
+	logger.Log(t.Context(), LevelTrace, "trace-check", slog.Int("status", 200))
 
 	out := buf.String()
 	assert.Contains(t, out, "  \"level\": \"TRACE\",\n")
@@ -155,7 +181,7 @@ func TestNewPrettyJSONHandler_WithAttrsAndWithGroup(t *testing.T) {
 
 func TestNewPrettyJSONHandler_WithIndent(t *testing.T) {
 	var buf bytes.Buffer
-	h := NewPrettyJSONHandler(&buf, nil).WithIndent("", "    ")
+	h := NewPrettyJSONHandler(&buf, nil).WithIndent("", "    ").WithNoColor(true)
 	logger := slog.New(h)
 
 	logger.Info("custom-indent", slog.Group("request", slog.String("userId", "usr_1")))
@@ -164,4 +190,3 @@ func TestNewPrettyJSONHandler_WithIndent(t *testing.T) {
 	assert.Contains(t, out, "\n    \"level\": \"INFO\",\n")
 	assert.Contains(t, out, "\n    \"request\": {\n        \"userId\": \"usr_1\"\n    }\n")
 }
-

@@ -5,9 +5,11 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 
@@ -323,4 +325,222 @@ func TestHTTPHandler_WithoutMiddlewareStillFlushes(t *testing.T) {
 	require.Len(t, lines, 1)
 	assert.Equal(t, "no-bag-failure", lines[0]["message"])
 	assert.Equal(t, true, lines[0]["request"].(map[string]any)["tea"])
+}
+
+func TestLoopRollup_AllSuccess(t *testing.T) {
+	var buf bytes.Buffer
+	slog.SetDefault(slog.New(NewJSONHandler(&buf, nil)))
+
+	items := []string{"itm_1", "itm_2", "itm_3", "itm_4", "itm_5"}
+
+	err := Run(t.Context(), "sync-inventory", func(ctx context.Context) error {
+		return LoopRollup(ctx, "inventoryService.processItem", items, func(iterCtx context.Context, i int, itemID string) error {
+			WithGroupFields(iterCtx, "request", Fields{
+				"itemId": itemID,
+				"index":  i,
+			})
+			return nil
+		})
+	})
+	require.NoError(t, err)
+
+	var line map[string]any
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &line))
+	assert.Equal(t, "INFO", line["level"])
+	assert.Equal(t, "sync-inventory-success", line["message"])
+
+	svc, ok := line["inventoryService"].(map[string]any)
+	require.True(t, ok)
+	rollup, ok := svc["processItem"].(map[string]any)
+	require.True(t, ok)
+
+	assert.Equal(t, float64(5), rollup["total"])
+	assert.Equal(t, float64(5), rollup["succeeded"])
+	assert.Equal(t, float64(0), rollup["failed"])
+	assert.NotContains(t, rollup, "failures", "successful iterations must not retain child snapshots")
+	assert.NotContains(t, rollup, "omittedFailures")
+}
+
+func TestLoopRollup_CappedFailuresAndBoundedPayload(t *testing.T) {
+	var buf bytes.Buffer
+	slog.SetDefault(slog.New(NewJSONHandler(&buf, nil)))
+
+	items := make([]string, 100)
+	for i := range items {
+		items[i] = fmt.Sprintf("itm_%d", i)
+	}
+
+	err := Run(t.Context(), "batch-charge", func(ctx context.Context) error {
+		return LoopRollupWithOptions(ctx, "billingService.chargeItem", items, LoopOptions{
+			MaxFailures: 2,
+		}, func(iterCtx context.Context, i int, itemID string) error {
+			WithGroupFields(iterCtx, "request", Fields{
+				"itemId": itemID,
+			})
+			if i == 10 || i == 20 || i == 30 || i == 40 || i == 50 {
+				return fmt.Errorf("charge failed for %s", itemID)
+			}
+			return nil
+		})
+	})
+	require.Error(t, err)
+
+	var line map[string]any
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &line))
+	assert.Equal(t, "ERROR", line["level"])
+	assert.Equal(t, "batch-charge-failure", line["message"])
+
+	svc, ok := line["billingService"].(map[string]any)
+	require.True(t, ok)
+	rollup, ok := svc["chargeItem"].(map[string]any)
+	require.True(t, ok)
+
+	assert.Equal(t, float64(100), rollup["total"])
+	assert.Equal(t, float64(95), rollup["succeeded"])
+	assert.Equal(t, float64(5), rollup["failed"])
+	assert.Equal(t, float64(3), rollup["omittedFailures"])
+
+	failures, ok := rollup["failures"].([]any)
+	require.True(t, ok)
+	require.Len(t, failures, 2)
+
+	firstFail, ok := failures[0].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, float64(10), firstFail["index"])
+	reqGroup, ok := firstFail["request"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, "itm_10", reqGroup["itemId"])
+}
+
+func TestLoopRollup_StopOnError(t *testing.T) {
+	var buf bytes.Buffer
+	slog.SetDefault(slog.New(NewJSONHandler(&buf, nil)))
+
+	items := []string{"itm_0", "itm_1", "itm_2", "itm_3"}
+
+	err := Run(t.Context(), "strict-batch", func(ctx context.Context) error {
+		return LoopRollupWithOptions(ctx, "processor.run", items, LoopOptions{
+			StopOnError: true,
+		}, func(iterCtx context.Context, i int, itemID string) error {
+			if i == 1 {
+				return errors.New("abort at index 1")
+			}
+			return nil
+		})
+	})
+	require.Error(t, err)
+
+	var line map[string]any
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &line))
+	proc := line["processor"].(map[string]any)["run"].(map[string]any)
+	assert.Equal(t, float64(2), proc["total"])
+	assert.Equal(t, float64(1), proc["succeeded"])
+	assert.Equal(t, float64(1), proc["failed"])
+}
+
+func TestLoopEmit_EmitsCorrelatedLinesAndParentSummary(t *testing.T) {
+	var buf bytes.Buffer
+	slog.SetDefault(slog.New(NewJSONHandler(&buf, nil)))
+
+	items := []string{"ord_1", "ord_2", "ord_3"}
+
+	err := Run(t.Context(), "fulfill-orders", func(ctx context.Context) error {
+		WithGroupField(ctx, "actor", "requestorId", "usr_admin")
+
+		return LoopEmit(ctx, "fulfill-order-item", items, func(iterCtx context.Context, i int, orderID string) error {
+			WithGroupField(iterCtx, "request", "orderId", orderID)
+			if i == 1 {
+				return errors.New("warehouse unavailable")
+			}
+			return nil
+		})
+	})
+	require.Error(t, err)
+
+	rawLines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	require.Len(t, rawLines, 4)
+
+	var parsed []map[string]any
+	for _, raw := range rawLines {
+		var m map[string]any
+		require.NoError(t, json.Unmarshal([]byte(raw), &m))
+		parsed = append(parsed, m)
+	}
+
+	assert.Equal(t, "fulfill-order-item-success", parsed[0]["message"])
+	assert.Equal(t, float64(0), parsed[0]["index"])
+	parent0 := parsed[0]["parent"].(map[string]any)
+	assert.Equal(t, "usr_admin", parent0["actor"].(map[string]any)["requestorId"])
+
+	assert.Equal(t, "fulfill-order-item-failure", parsed[1]["message"])
+	assert.Equal(t, "ERROR", parsed[1]["level"])
+	assert.Equal(t, float64(1), parsed[1]["index"])
+
+	assert.Equal(t, "fulfill-order-item-success", parsed[2]["message"])
+	assert.Equal(t, float64(2), parsed[2]["index"])
+
+	parentLine := parsed[3]
+	assert.Equal(t, "fulfill-orders-failure", parentLine["message"])
+	loopSummary := parentLine["fulfill-order-item"].(map[string]any)
+	assert.Equal(t, float64(3), loopSummary["total"])
+	assert.Equal(t, float64(2), loopSummary["succeeded"])
+	assert.Equal(t, float64(1), loopSummary["failed"])
+}
+
+func TestLoopEmit_WithRepresentativeSampling(t *testing.T) {
+	var buf bytes.Buffer
+	handler := NewSamplingHandler(NewJSONHandler(&buf, nil), 0.25)
+	slog.SetDefault(slog.New(handler))
+
+	items := make([]int, 8)
+	for i := range items {
+		items[i] = i
+	}
+
+	_ = Run(t.Context(), "dispatch-webhooks", func(ctx context.Context) error {
+		return LoopEmit(ctx, "sampled-item", items, func(iterCtx context.Context, i int, val int) error {
+			if i == 2 || i == 3 || i == 5 || i == 7 {
+				return errors.New("webhook failure")
+			}
+			return nil
+		})
+	})
+
+	rawLines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	// 8 iterations at 25% sample rate (2 windows of 4) -> 2 child lines + 1 parent line (never orphaned) = 3 lines
+	require.Len(t, rawLines, 3)
+
+	var parentLine map[string]any
+	require.NoError(t, json.Unmarshal([]byte(rawLines[2]), &parentLine))
+	assert.Equal(t, "dispatch-webhooks-failure", parentLine["message"])
+}
+
+func TestLoopEmit_StopOnError(t *testing.T) {
+	var buf bytes.Buffer
+	slog.SetDefault(slog.New(NewJSONHandler(&buf, nil)))
+
+	items := []string{"ord_0", "ord_1", "ord_2", "ord_3"}
+
+	err := Run(t.Context(), "strict-emit", func(ctx context.Context) error {
+		return LoopEmitWithOptions(ctx, "emit-item", items, LoopOptions{
+			StopOnError: true,
+		}, func(iterCtx context.Context, i int, orderID string) error {
+			if i == 1 {
+				return errors.New("stop at 1")
+			}
+			return nil
+		})
+	})
+	require.Error(t, err)
+
+	rawLines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	// 2 child lines (index 0 and index 1) + 1 parent line = 3 lines
+	require.Len(t, rawLines, 3)
+
+	var parentLine map[string]any
+	require.NoError(t, json.Unmarshal([]byte(rawLines[2]), &parentLine))
+	summary := parentLine["emit-item"].(map[string]any)
+	assert.Equal(t, float64(2), summary["total"])
+	assert.Equal(t, float64(1), summary["succeeded"])
+	assert.Equal(t, float64(1), summary["failed"])
 }

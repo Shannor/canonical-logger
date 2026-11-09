@@ -56,14 +56,41 @@ const maxGroupDepth = 3
 // Groups support dot-separated paths (e.g. "db.getCampaignById") for nesting
 // up to maxGroupDepth levels deep.
 type FieldBag struct {
-	mu      sync.Mutex
-	root    Root
-	groups  Groups
-	message string
-	logger  *slog.Logger
+	mu           sync.Mutex
+	root         Root
+	groups       Groups
+	message      string
+	logger       *slog.Logger
+	parent       *FieldBag
+	childEmitted bool
 
 	// outcome tracks the boundary result recorded by Run so failures are sticky.
 	outcome outcome
+}
+
+func (b *FieldBag) markParentChildEmitted() {
+	if b == nil || b.parent == nil {
+		return
+	}
+	b.parent.setChildEmitted()
+}
+
+func (b *FieldBag) setChildEmitted() {
+	b.mu.Lock()
+	b.childEmitted = true
+	b.mu.Unlock()
+	if b.parent != nil {
+		b.parent.setChildEmitted()
+	}
+}
+
+func (b *FieldBag) hasEmittedChild() bool {
+	if b == nil {
+		return false
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.childEmitted
 }
 
 // outcome is the boundary result recorded on a FieldBag.
@@ -299,6 +326,7 @@ func (b *FieldBag) appendAttrsLocked(attrs []slog.Attr) []slog.Attr {
 func NewContext(ctx context.Context) context.Context {
 	return context.WithValue(ctx, fieldBagCtxKey{}, &FieldBag{
 		logger: rawLoggerFromContext(ctx),
+		parent: BagFromContext(ctx),
 	})
 }
 

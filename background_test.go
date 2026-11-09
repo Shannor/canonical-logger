@@ -64,54 +64,6 @@ func captureBackground(t *testing.T, fn func()) []map[string]any {
 // deferred flush() after its fn body returns.
 func goWait() { time.Sleep(20 * time.Millisecond) }
 
-// --- NewBackground ---
-
-func TestNewBackground_ReturnsContextWithBag(t *testing.T) {
-	ctx, flush := NewBackground("test-job")
-	defer flush()
-
-	bag := BagFromContext(ctx)
-	require.NotNil(t, bag, "NewBackground must attach a FieldBag to the returned context")
-}
-
-func TestNewBackground_FlushEmitsCanonicalLine(t *testing.T) {
-	lines := captureBackground(t, func() {
-		_, flush := NewBackground("flush-test")
-		flush()
-	})
-
-	require.Len(t, lines, 1)
-	assert.Equal(t, "flush-test", lines[0]["job"])
-	assert.Equal(t, "canonical-log-line", lines[0]["message"])
-	assert.NotEmpty(t, lines[0]["latency"])
-}
-
-func TestNewBackground_FlushIncludesFieldBagFields(t *testing.T) {
-	lines := captureBackground(t, func() {
-		ctx, flush := NewBackground("enriched-job")
-		WithField(ctx, "rows", 42)
-		WithGroupFields(ctx, "error", map[string]any{"msg": "oops"})
-		flush()
-	})
-
-	require.Len(t, lines, 1)
-	line := lines[0]
-	assert.Equal(t, float64(42), line["rows"])
-	errGroup, ok := line["error"].(map[string]any)
-	require.True(t, ok)
-	assert.Equal(t, "oops", errGroup["msg"])
-}
-
-func TestNewBackground_FlushOnceOnly(t *testing.T) {
-	lines := captureBackground(t, func() {
-		_, flush := NewBackground("once-job")
-		flush()
-		flush() // second call must be a no-op
-	})
-
-	assert.Len(t, lines, 1, "flush must emit exactly one canonical line regardless of how many times it is called")
-}
-
 // --- Run (standalone synchronous task) ---
 
 func TestRun_StandaloneEmitsCanonicalLine(t *testing.T) {
@@ -378,9 +330,10 @@ func TestGo_RecoversPanic_SetsResult(t *testing.T) {
 
 func TestBackground_ErrorLogLevel(t *testing.T) {
 	lines := captureBackground(t, func() {
-		ctx, flush := NewBackground("error-job")
-		WithGroupFields(ctx, "error", map[string]any{"msg": "something broke"})
-		flush()
+		_ = Run(t.Context(), "error-job", func(ctx context.Context) error {
+			WithGroupFields(ctx, "error", Fields{"msg": "something broke"})
+			return nil
+		})
 	})
 
 	require.Len(t, lines, 1)
@@ -389,9 +342,10 @@ func TestBackground_ErrorLogLevel(t *testing.T) {
 
 func TestBackground_WarningLevel(t *testing.T) {
 	lines := captureBackground(t, func() {
-		ctx, flush := NewBackground("warn-job")
-		WithGroupFields(ctx, "warning", map[string]any{"msg": "something is fishy"})
-		flush()
+		_ = Run(t.Context(), "warn-job", func(ctx context.Context) error {
+			WithGroupFields(ctx, "warning", Fields{"msg": "something is fishy"})
+			return nil
+		})
 	})
 
 	require.Len(t, lines, 1)
@@ -400,10 +354,11 @@ func TestBackground_WarningLevel(t *testing.T) {
 
 func TestBackground_ErrorTakesPrecedenceOverWarning(t *testing.T) {
 	lines := captureBackground(t, func() {
-		ctx, flush := NewBackground("both-job")
-		WithField(ctx, "warning", "minor issue")
-		WithGroupFields(ctx, "error", map[string]any{"msg": "major issue"})
-		flush()
+		_ = Run(t.Context(), "both-job", func(ctx context.Context) error {
+			WithField(ctx, "warning", "minor issue")
+			WithGroupFields(ctx, "error", Fields{"msg": "major issue"})
+			return nil
+		})
 	})
 
 	require.Len(t, lines, 1)

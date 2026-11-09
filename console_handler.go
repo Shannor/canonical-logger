@@ -25,6 +25,18 @@ const (
 	ansiCyan    = "\x1b[36m"
 )
 
+// ConsoleFormat specifies the output layout used by ConsoleHandler.
+type ConsoleFormat int
+
+const (
+	// ConsoleFormatInline renders each canonical log line on a single line (default).
+	ConsoleFormatInline ConsoleFormat = iota
+
+	// ConsoleFormatTree renders each canonical log line as a multi-line box-drawing
+	// tree with aligned key-value pairs per group.
+	ConsoleFormatTree
+)
+
 // ConsoleHandlerOptions configures ConsoleHandler behavior.
 type ConsoleHandlerOptions struct {
 	// Level reports the minimum record level that will be logged.
@@ -37,16 +49,20 @@ type ConsoleHandlerOptions struct {
 	// TimeFormat specifies the time layout for timestamps.
 	// Defaults to "15:04:05.000" if empty.
 	TimeFormat string
+
+	// Format selects single-line inline output (ConsoleFormatInline) or
+	// multi-line tree output (ConsoleFormatTree).
+	Format ConsoleFormat
 }
 
 // ConsoleHandler is a human-readable, optionally colorized slog.Handler
 // modeled after zerolog.ConsoleWriter for local development.
 type ConsoleHandler struct {
-	opts        ConsoleHandlerOptions
-	w           io.Writer
-	mu          *sync.Mutex
+	opts         ConsoleHandlerOptions
+	w            io.Writer
+	mu           *sync.Mutex
 	preformatted []slog.Attr
-	groups      []string
+	groups       []string
 }
 
 // NewConsoleHandler creates a new ConsoleHandler writing to w.
@@ -63,6 +79,17 @@ func NewConsoleHandler(w io.Writer, opts *ConsoleHandlerOptions) *ConsoleHandler
 		w:    w,
 		mu:   &sync.Mutex{},
 	}
+}
+
+// NewTreeHandler creates a ConsoleHandler configured with ConsoleFormatTree for
+// colorized, multi-line tree output in local development.
+func NewTreeHandler(w io.Writer, opts *ConsoleHandlerOptions) *ConsoleHandler {
+	var o ConsoleHandlerOptions
+	if opts != nil {
+		o = *opts
+	}
+	o.Format = ConsoleFormatTree
+	return NewConsoleHandler(w, &o)
 }
 
 var consoleBufPool = sync.Pool{
@@ -85,16 +112,27 @@ func (h *ConsoleHandler) Handle(_ context.Context, r slog.Record) error {
 	buf := consoleBufPool.Get().(*bytes.Buffer)
 	buf.Reset()
 
+	if h.opts.Format == ConsoleFormatTree {
+		h.handleTree(buf, r)
+	} else {
+		h.handleInline(buf, r)
+	}
+
+	h.mu.Lock()
+	_, err := h.w.Write(buf.Bytes())
+	h.mu.Unlock()
+
+	if buf.Cap() <= 16384 {
+		consoleBufPool.Put(buf)
+	}
+	return err
+}
+
+func (h *ConsoleHandler) handleInline(buf *bytes.Buffer, r slog.Record) {
 	if !r.Time.IsZero() {
 		var timeBuf [64]byte
 		ts := r.Time.AppendFormat(timeBuf[:0], h.opts.TimeFormat)
-		if h.opts.NoColor {
-			buf.Write(ts)
-		} else {
-			buf.WriteString(ansiDim)
-			buf.Write(ts)
-			buf.WriteString(ansiReset)
-		}
+		h.writeColored(buf, ansiDim, string(ts))
 		buf.WriteByte(' ')
 	}
 
@@ -128,15 +166,6 @@ func (h *ConsoleHandler) Handle(_ context.Context, r slog.Record) error {
 	}
 
 	buf.WriteByte('\n')
-
-	h.mu.Lock()
-	_, err := h.w.Write(buf.Bytes())
-	h.mu.Unlock()
-
-	if buf.Cap() <= 16384 {
-		consoleBufPool.Put(buf)
-	}
-	return err
 }
 
 // WithAttrs implements slog.Handler.WithAttrs.
@@ -336,5 +365,242 @@ func formatConsoleLevel(level slog.Level) (string, string) {
 		return "DBG", ansiBlue
 	default:
 		return "TRC", ansiMagenta
+	}
+}
+
+type treeNode struct {
+	name   string
+	leaves []slog.Attr
+	groups []treeNode
+}
+
+func (h *ConsoleHandler) collectAttrs(r slog.Record) []slog.Attr {
+	total := len(h.preformatted) + r.NumAttrs()
+	if total == 0 {
+		return nil
+	}
+	all := make([]slog.Attr, 0, total)
+	all = append(all, h.preformatted...)
+
+	if len(h.groups) == 0 {
+		r.Attrs(func(a slog.Attr) bool {
+			all = append(all, a)
+			return true
+		})
+	} else if r.NumAttrs() > 0 {
+		recordAttrs := make([]slog.Attr, 0, r.NumAttrs())
+		r.Attrs(func(a slog.Attr) bool {
+			recordAttrs = append(recordAttrs, a)
+			return true
+		})
+		for i := len(h.groups) - 1; i >= 0; i-- {
+			recordAttrs = []slog.Attr{slog.GroupAttrs(h.groups[i], recordAttrs...)}
+		}
+		all = append(all, recordAttrs...)
+	}
+	return all
+}
+
+func (h *ConsoleHandler) handleTree(buf *bytes.Buffer, r slog.Record) {
+	if !r.Time.IsZero() {
+		var timeBuf [64]byte
+		ts := r.Time.AppendFormat(timeBuf[:0], h.opts.TimeFormat)
+		h.writeColored(buf, ansiDim, string(ts))
+		buf.WriteByte(' ')
+	}
+
+	lvlLabel, lvlColor := formatConsoleLevel(r.Level)
+	h.writeColored(buf, lvlColor, lvlLabel)
+	buf.WriteByte(' ')
+
+	msgColor := ansiBold
+	if r.Level >= LevelError {
+		msgColor = ansiBold + ansiRed
+	}
+	h.writeColored(buf, msgColor, r.Message)
+
+	var rootScalars []slog.Attr
+	var groups []treeNode
+
+	for _, a := range h.collectAttrs(r) {
+		a.Value = a.Value.Resolve()
+		if a.Equal(slog.Attr{}) {
+			continue
+		}
+		if a.Value.Kind() == slog.KindGroup {
+			groups = append(groups, buildTreeNodes(a.Key, a.Value.Group())...)
+		} else {
+			rootScalars = append(rootScalars, a)
+		}
+	}
+
+	if len(rootScalars) > 0 {
+		buf.WriteString("  ")
+		h.writeColored(buf, ansiDim, "(")
+		for i, a := range rootScalars {
+			if i > 0 {
+				buf.WriteByte(' ')
+			}
+			keyColor := ansiCyan
+			isErr := a.Key == "error" || a.Key == "err"
+			if isErr {
+				keyColor = ansiRed
+			}
+			h.writeColored(buf, keyColor, a.Key)
+			h.writeColored(buf, ansiDim, "=")
+			h.writeTreeValue(buf, isErr, a.Value)
+		}
+		h.writeColored(buf, ansiDim, ")")
+	}
+	buf.WriteByte('\n')
+
+	for i, g := range groups {
+		isLast := i == len(groups)-1
+		isErrGroup := g.name == "error" || strings.HasPrefix(g.name, "error.")
+		h.renderTreeNode(buf, "", isLast, isErrGroup, g)
+	}
+}
+
+func buildTreeNodes(prefix string, attrs []slog.Attr) []treeNode {
+	var leaves []slog.Attr
+	var subGroups []slog.Attr
+	hasSliceElements := false
+
+	for _, a := range attrs {
+		a.Value = a.Value.Resolve()
+		if a.Equal(slog.Attr{}) {
+			continue
+		}
+		if a.Value.Kind() == slog.KindGroup {
+			if len(a.Value.Group()) > 0 {
+				if strings.HasPrefix(a.Key, "[") {
+					hasSliceElements = true
+				}
+				subGroups = append(subGroups, a)
+			}
+			continue
+		}
+		if a.Value.Kind() == slog.KindAny {
+			if slice, ok := a.Value.Any().([]Fields); ok && len(slice) > 0 {
+				elemAttrs := make([]slog.Attr, 0, len(slice))
+				for idx, elem := range slice {
+					elemAttrs = append(elemAttrs, buildGroupAttr(fmt.Sprintf("[%d]", idx), elem))
+				}
+				subGroups = append(subGroups, slog.GroupAttrs(a.Key, elemAttrs...))
+				continue
+			}
+		}
+		leaves = append(leaves, a)
+	}
+
+	// If this group only wraps sub-groups (e.g. "campaignService" -> "create"),
+	// collapse the path to "campaignService.create" (unless children are slice elements like "[0]").
+	if len(leaves) == 0 && len(subGroups) > 0 && !hasSliceElements {
+		var collapsed []treeNode
+		for _, sg := range subGroups {
+			name := sg.Key
+			if prefix != "" && name != "" {
+				name = prefix + "." + name
+			} else if prefix != "" {
+				name = prefix
+			}
+			collapsed = append(collapsed, buildTreeNodes(name, sg.Value.Group())...)
+		}
+		return collapsed
+	}
+
+	if len(leaves) == 0 && len(subGroups) == 0 {
+		return nil
+	}
+
+	node := treeNode{
+		name:   prefix,
+		leaves: leaves,
+	}
+	for _, sg := range subGroups {
+		node.groups = append(node.groups, buildTreeNodes(sg.Key, sg.Value.Group())...)
+	}
+	return []treeNode{node}
+}
+
+func (h *ConsoleHandler) renderTreeNode(buf *bytes.Buffer, indent string, isLast, isErrGroup bool, node treeNode) {
+	connector := "├─ "
+	childIndent := indent + "│  "
+	if isLast {
+		connector = "└─ "
+		childIndent = indent + "   "
+	}
+
+	h.writeColored(buf, ansiDim, indent+connector)
+	headerColor := ansiBold + ansiCyan
+	if isErrGroup {
+		headerColor = ansiBold + ansiRed
+	}
+	h.writeColored(buf, headerColor, node.name)
+	buf.WriteByte('\n')
+
+	maxKeyLen := 0
+	for _, leaf := range node.leaves {
+		if len(leaf.Key) > maxKeyLen {
+			maxKeyLen = len(leaf.Key)
+		}
+	}
+
+	totalChildren := len(node.leaves) + len(node.groups)
+	childIdx := 0
+
+	for _, leaf := range node.leaves {
+		childIdx++
+		leafLast := childIdx == totalChildren
+		leafConn := "├─ "
+		if leafLast {
+			leafConn = "└─ "
+		}
+		h.writeColored(buf, ansiDim, childIndent+leafConn)
+
+		isErrKey := isErrGroup || leaf.Key == "err" || leaf.Key == "error"
+		keyColor := ansiCyan
+		if isErrKey {
+			keyColor = ansiRed
+		}
+		h.writeColored(buf, keyColor, leaf.Key)
+		h.writeColored(buf, ansiDim, ":")
+
+		padding := maxKeyLen - len(leaf.Key) + 2
+		for range padding {
+			buf.WriteByte(' ')
+		}
+		h.writeTreeValue(buf, isErrKey, leaf.Value)
+		buf.WriteByte('\n')
+	}
+
+	for _, sg := range node.groups {
+		childIdx++
+		sgLast := childIdx == totalChildren
+		sgErr := isErrGroup || sg.name == "error"
+		h.renderTreeNode(buf, childIndent, sgLast, sgErr, sg)
+	}
+}
+
+func (h *ConsoleHandler) writeTreeValue(buf *bytes.Buffer, isError bool, v slog.Value) {
+	if h.opts.NoColor {
+		writeSlogValue(buf, v)
+		return
+	}
+	color := ""
+	switch {
+	case isError:
+		color = ansiRed
+	case v.Kind() == slog.KindBool:
+		color = ansiYellow
+	case v.Kind() == slog.KindInt64, v.Kind() == slog.KindUint64, v.Kind() == slog.KindFloat64, v.Kind() == slog.KindDuration:
+		color = ansiMagenta
+	}
+	if color != "" {
+		buf.WriteString(color)
+	}
+	writeSlogValue(buf, v)
+	if color != "" {
+		buf.WriteString(ansiReset)
 	}
 }

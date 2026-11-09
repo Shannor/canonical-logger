@@ -8,14 +8,6 @@ import (
 	"time"
 )
 
-// NewBackground creates a fresh canonical log context for use outside of HTTP requests.
-// Returns a context with a FieldBag attached and a flush func.
-// The flush func emits the canonical log line and is safe to call multiple times (only emits once).
-// Prefer Run, RunFunc, and Go over calling this directly.
-func NewBackground(name string) (context.Context, func()) {
-	return newBackground(context.Background(), name)
-}
-
 func newBackground(parentCtx context.Context, name string) (context.Context, func()) {
 	start := time.Now()
 	baseCtx := context.Background()

@@ -12,7 +12,7 @@ Traditional application logging treats logging as an **immediate side effect**: 
 - Every HTTP request, RPC call, consumed message, cron execution, or background job is a single **Unit of Work** backed by an isolated `*clog.FieldBag` on `context.Context`.
 - Domain and infrastructure layers enrich the active `FieldBag` as execution traverses the stack, without emitting I/O side effects or knowing how the event will be transported.
 - Boundary wrappers (`clog.Run`, `clog.RunValue`, `clog.RunFunc`, `clog.HTTPHandler`, `clog.Go`) wrap the unit of work's execution (ergonomically shaped like `errgroup.Go` or `db.RunInTx(ctx, func(ctx) error)`) and record its outcome (`<event>-success` vs `<event>-failure`) strictly from the returned `error`.
-- Unlike a database transaction—which discards state on failure—a failed Unit of Work **preserves every field accumulated up to the point of failure** and guarantees 100% retention under `SamplingHandler`.
+- Unlike a database transaction—which discards state on failure—a failed Unit of Work **preserves every field accumulated up to the point of failure** alongside structured error metadata.
 - When the outermost boundary exits, the transport middleware or task runner emits the finalized `FieldBag` as a single wide `slog` event.
 
 ### Unit of Work Concepts in `clog`
@@ -62,7 +62,7 @@ github.com/Shannor/canonical-logger (Pure Go Standard Library)
 ├── sampling.go             # LevelSampler, SamplingHandler, SampleEvaluator
 ├── console_handler.go      # Colorized human-readable ConsoleHandler for local development
 ├── fieldbag.go             # Thread-safe FieldBag, ContextResolver port, WithField(s)/WithAttrs helpers
-├── result.go               # Run, RunValue, HTTPHandler (return-value results & standalone flush), ErrorFormatter
+├── result.go               # Run, RunValue, HTTPHandler, LoopRollup, LoopEmit, ErrorFormatter
 └── background.go           # Detached goroutines (Go) and zero-arg closures (RunFunc)
 ```
 

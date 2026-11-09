@@ -299,6 +299,15 @@ Vendor SDKs must be isolated into standalone subpackages so consumers only impor
   - Eliminates boilerplate `bytes.Buffer` setup and manual JSON unmarshaling in unit and integration tests.
 - [ ] **`sync.Pool` for High-Throughput Allocations**:
   - Benchmark and implement `sync.Pool` for `FieldBag` struct instances and nested map allocators in high-throughput environments.
+- [x] **Complex Loop & Batch Logging Within a `Run` Unit of Work (`LoopRollup` vs. `LoopEmit`)**:
+  - Calling `WithGroupFields` inside a `for` loop overwrites the same group keys on each iteration, while attaching $N$ raw child `FieldBag`s onto a parent wide event (e.g. a 100+ item loop) risks exceeding log ingestion payload limits (256 KB in GCP, 1 MB in Datadog) and spiking per-request heap memory.
+  - Provide two explicit loop functions so callers make an intentional choice at the call site between rolling up into the parent wide event or emitting independent canonical lines:
+    1. **`clog.LoopRollup` (In-Bag $O(1)$ Rollup)**:
+       - Aggregates iteration metrics on the parent `FieldBag` under the loop name (`total`, `succeeded`, `failed`, `totalDurationMs`, `maxDurationMs`) with $O(1)$ bounded payload size.
+       - Retains full child `FieldBag` snapshots **only for failed/warning iterations** up to a small configurable cap (e.g. max 5–10 failures).
+    2. **`clog.LoopEmit` (Independent Correlated Child Emissions)**:
+       - Opens a fresh child `FieldBag` per iteration and immediately flushes an independent canonical log line on iteration exit, correlated to the parent Unit of Work (`parent.job`, `traceId`).
+       - Keeps per-iteration memory $O(1)$ and works naturally with uniform representative sampling (`SamplingHandler`).
 
 ---
 

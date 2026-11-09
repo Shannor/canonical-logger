@@ -272,3 +272,198 @@ func panicError(name string, r any) error {
 	}
 	return fmt.Errorf("panic in %q: %v", name, r)
 }
+
+// DefaultMaxRollupFailures is the default maximum number of failed iteration
+// FieldBag snapshots retained in a LoopRollup summary when LoopOptions.MaxFailures <= 0.
+const DefaultMaxRollupFailures = 10
+
+// LoopOptions configures the behavior of LoopRollupWithOptions and LoopEmitWithOptions.
+type LoopOptions struct {
+	// MaxFailures caps the number of failed iteration FieldBag snapshots
+	// retained in a LoopRollup summary. If <= 0, DefaultMaxRollupFailures (10) is used.
+	MaxFailures int
+
+	// StopOnError stops iterating immediately upon the first non-nil error returned by fn.
+	StopOnError bool
+}
+
+// LoopRollup executes fn for each item in items inside an isolated child FieldBag,
+// rolling up aggregate execution metrics into the parent FieldBag under group name
+// in O(1) bounded space:
+//
+//   - "total":           number of iterations executed
+//   - "succeeded":       number of successful iterations
+//   - "failed":          number of failed iterations
+//   - "totalDurationMs": cumulative duration across iterations in milliseconds
+//   - "maxDurationMs":   slowest single iteration in milliseconds
+//   - "failures":        capped slice of child FieldBag snapshots for failed iterations
+//     (up to DefaultMaxRollupFailures)
+//   - "omittedFailures": count of additional failures beyond the cap (only set when > 0)
+//
+// Successful child FieldBags are discarded immediately after each iteration so payload
+// size and memory remain bounded regardless of len(items). Returns errors.Join of any
+// iteration errors.
+func LoopRollup[T any](ctx context.Context, name string, items []T, fn func(ctx context.Context, index int, item T) error) error {
+	return LoopRollupWithOptions(ctx, name, items, LoopOptions{}, fn)
+}
+
+// LoopRollupWithOptions is like LoopRollup but accepts LoopOptions to customize MaxFailures
+// and StopOnError behavior.
+func LoopRollupWithOptions[T any](ctx context.Context, name string, items []T, opts LoopOptions, fn func(ctx context.Context, index int, item T) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	maxFailures := opts.MaxFailures
+	if maxFailures <= 0 {
+		maxFailures = DefaultMaxRollupFailures
+	}
+
+	var (
+		total         int
+		succeeded     int
+		failed        int
+		totalDuration time.Duration
+		maxDuration   time.Duration
+		failures      []Fields
+		errs          []error
+	)
+
+	defer func() {
+		summary := Fields{
+			"total":           total,
+			"succeeded":       succeeded,
+			"failed":          failed,
+			"totalDurationMs": totalDuration.Milliseconds(),
+			"maxDurationMs":   maxDuration.Milliseconds(),
+		}
+		if len(failures) > 0 {
+			summary["failures"] = failures
+			if failed > len(failures) {
+				summary["omittedFailures"] = failed - len(failures)
+			}
+		}
+		WithGroupFields(ctx, name, summary)
+	}()
+
+	for i, item := range items {
+		iterStart := time.Now()
+		iterCtx := NewContext(ctx)
+		iterBag := BagFromContext(iterCtx)
+
+		iterErr := fn(iterCtx, i, item)
+
+		iterDuration := time.Since(iterStart)
+		total++
+		totalDuration += iterDuration
+		if iterDuration > maxDuration {
+			maxDuration = iterDuration
+		}
+
+		isFailed := iterErr != nil || iterBag.hasGroup("error")
+		if isFailed {
+			failed++
+			if iterErr != nil {
+				recordResult(iterCtx, name, iterErr)
+				errs = append(errs, iterErr)
+			}
+			if len(failures) < maxFailures {
+				snap := iterBag.snapshot()
+				if snap == nil {
+					snap = make(Fields)
+				}
+				snap["index"] = i
+				snap["durationMs"] = iterDuration.Milliseconds()
+				failures = append(failures, snap)
+			}
+		} else {
+			succeeded++
+		}
+
+		if isFailed && opts.StopOnError {
+			break
+		}
+	}
+
+	return errors.Join(errs...)
+}
+
+// LoopEmit executes fn for each item in items inside an isolated child FieldBag and
+// immediately flushes an independent canonical log line at the end of each iteration,
+// correlated to the parent FieldBag via a "parent" group and an "index" root field.
+//
+// In addition to emitting per-iteration canonical lines (which pass through any configured
+// SamplingHandler for uniform representative sampling), LoopEmit records lightweight
+// aggregate counts ("total", "succeeded", "failed", "totalDurationMs", "maxDurationMs")
+// under group name on the parent FieldBag. Returns errors.Join of any iteration errors.
+func LoopEmit[T any](ctx context.Context, name string, items []T, fn func(ctx context.Context, index int, item T) error) error {
+	return LoopEmitWithOptions(ctx, name, items, LoopOptions{}, fn)
+}
+
+// LoopEmitWithOptions is like LoopEmit but accepts LoopOptions to customize StopOnError.
+func LoopEmitWithOptions[T any](ctx context.Context, name string, items []T, opts LoopOptions, fn func(ctx context.Context, index int, item T) error) error {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+
+	parentSnap := BagFromContext(ctx).snapshot()
+	parentLogger := rawLoggerFromContext(ctx)
+
+	var (
+		total         int
+		succeeded     int
+		failed        int
+		totalDuration time.Duration
+		maxDuration   time.Duration
+		errs          []error
+	)
+
+	defer func() {
+		WithGroupFields(ctx, name, Fields{
+			"total":           total,
+			"succeeded":       succeeded,
+			"failed":          failed,
+			"totalDurationMs": totalDuration.Milliseconds(),
+			"maxDurationMs":   maxDuration.Milliseconds(),
+		})
+	}()
+
+	for i, item := range items {
+		iterStart := time.Now()
+		iterCtx := NewContext(ctx)
+		if parentLogger != nil {
+			iterCtx = NewContextWithLogger(iterCtx, parentLogger)
+		}
+		iterBag := BagFromContext(iterCtx)
+		iterBag.Set("index", i)
+		if len(parentSnap) > 0 {
+			iterBag.setGroupMany("parent", parentSnap)
+		}
+
+		iterErr := fn(iterCtx, i, item)
+		recordResult(iterCtx, name, iterErr)
+		flushBag(iterCtx, iterBag, name, iterStart)
+
+		iterDuration := time.Since(iterStart)
+		total++
+		totalDuration += iterDuration
+		if iterDuration > maxDuration {
+			maxDuration = iterDuration
+		}
+
+		isFailed := iterErr != nil || iterBag.hasGroup("error")
+		if isFailed {
+			failed++
+			if iterErr != nil {
+				errs = append(errs, iterErr)
+			}
+		} else {
+			succeeded++
+		}
+
+		if isFailed && opts.StopOnError {
+			break
+		}
+	}
+
+	return errors.Join(errs...)
+}

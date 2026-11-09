@@ -63,10 +63,11 @@ type PrettyJSONHandler struct {
 }
 
 type prettyJSONWriter struct {
-	mu     sync.Mutex
-	w      io.Writer
-	prefix string
-	indent string
+	mu      sync.Mutex
+	w       io.Writer
+	prefix  string
+	indent  string
+	noColor bool
 }
 
 func (pw *prettyJSONWriter) Write(p []byte) (int, error) {
@@ -83,7 +84,13 @@ func (pw *prettyJSONWriter) Write(p []byte) (int, error) {
 		}
 	}()
 
-	if err := json.Indent(buf, trimmed, pw.prefix, pw.indent); err != nil {
+	pw.mu.Lock()
+	prefix := pw.prefix
+	indent := pw.indent
+	noColor := pw.noColor
+	pw.mu.Unlock()
+
+	if err := json.Indent(buf, trimmed, prefix, indent); err != nil {
 		pw.mu.Lock()
 		_, wErr := pw.w.Write(p)
 		pw.mu.Unlock()
@@ -94,8 +101,22 @@ func (pw *prettyJSONWriter) Write(p []byte) (int, error) {
 	}
 	buf.WriteByte('\n')
 
+	outBytes := buf.Bytes()
+	var colorBuf *bytes.Buffer
+	if !noColor {
+		colorBuf = consoleBufPool.Get().(*bytes.Buffer)
+		colorBuf.Reset()
+		defer func() {
+			if colorBuf.Cap() <= 16384 {
+				consoleBufPool.Put(colorBuf)
+			}
+		}()
+		colorizeIndentedJSON(colorBuf, outBytes)
+		outBytes = colorBuf.Bytes()
+	}
+
 	pw.mu.Lock()
-	_, err := pw.w.Write(buf.Bytes())
+	_, err := pw.w.Write(outBytes)
 	pw.mu.Unlock()
 	if err != nil {
 		return 0, err
@@ -103,8 +124,156 @@ func (pw *prettyJSONWriter) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
+func colorizeIndentedJSON(dst *bytes.Buffer, src []byte) {
+	var (
+		depth         int
+		errGroupDepth int
+		lastKey       string
+	)
+
+	for i := 0; i < len(src); {
+		c := src[i]
+
+		// Whitespace
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' {
+			dst.WriteByte(c)
+			i++
+			continue
+		}
+
+		// Structural punctuation
+		if c == '{' || c == '}' || c == '[' || c == ']' || c == ':' || c == ',' {
+			if c == '{' {
+				depth++
+				if lastKey == "error" && errGroupDepth == 0 {
+					errGroupDepth = depth
+				}
+			} else if c == '}' {
+				if depth == errGroupDepth {
+					errGroupDepth = 0
+				}
+				if depth > 0 {
+					depth--
+				}
+			}
+			dst.WriteString(ansiDim)
+			dst.WriteByte(c)
+			dst.WriteString(ansiReset)
+			i++
+			continue
+		}
+
+		// String token (key or value)
+		if c == '"' {
+			end := i + 1
+			for end < len(src) {
+				if src[end] == '\\' {
+					end += 2
+					continue
+				}
+				if src[end] == '"' {
+					break
+				}
+				end++
+			}
+			if end >= len(src) {
+				end = len(src) - 1
+			}
+			token := src[i : end+1]
+			unquoted := string(src[i+1 : end])
+
+			// Look ahead past horizontal whitespace to check for ':'
+			look := end + 1
+			for look < len(src) && (src[look] == ' ' || src[look] == '\t') {
+				look++
+			}
+			isKey := look < len(src) && src[look] == ':'
+			inError := errGroupDepth > 0
+
+			if isKey {
+				lastKey = unquoted
+				keyColor := ansiCyan
+				if unquoted == "error" && errGroupDepth == 0 {
+					keyColor = ansiBold + ansiRed
+				} else if inError || unquoted == "err" || unquoted == "error" {
+					keyColor = ansiRed
+				}
+				dst.WriteString(keyColor)
+				dst.Write(token)
+				dst.WriteString(ansiReset)
+			} else {
+				valColor := jsonStringValueColor(lastKey, unquoted, inError)
+				dst.WriteString(valColor)
+				dst.Write(token)
+				dst.WriteString(ansiReset)
+			}
+			i = end + 1
+			continue
+		}
+
+		// Number token
+		if c == '-' || (c >= '0' && c <= '9') {
+			end := i + 1
+			for end < len(src) {
+				b := src[end]
+				if (b >= '0' && b <= '9') || b == '.' || b == 'e' || b == 'E' || b == '+' || b == '-' {
+					end++
+				} else {
+					break
+				}
+			}
+			dst.WriteString(ansiMagenta)
+			dst.Write(src[i:end])
+			dst.WriteString(ansiReset)
+			i = end
+			continue
+		}
+
+		// Boolean or null literal
+		if c >= 'a' && c <= 'z' {
+			end := i + 1
+			for end < len(src) && src[end] >= 'a' && src[end] <= 'z' {
+				end++
+			}
+			dst.WriteString(ansiYellow)
+			dst.Write(src[i:end])
+			dst.WriteString(ansiReset)
+			i = end
+			continue
+		}
+
+		dst.WriteByte(c)
+		i++
+	}
+}
+
+func jsonStringValueColor(key, val string, inError bool) string {
+	if inError || key == "err" || key == "error" {
+		return ansiRed
+	}
+	switch key {
+	case "level", "severity":
+		switch val {
+		case "PANIC", "FATAL", "ERROR":
+			return ansiBold + ansiRed
+		case "WARN", "WARNING":
+			return ansiYellow
+		case "INFO":
+			return ansiGreen
+		case "DEBUG":
+			return ansiBlue
+		case "TRACE":
+			return ansiMagenta
+		}
+	case "message":
+		return ansiBold
+	}
+	return ansiGreen
+}
+
 // NewPrettyJSONHandler creates a PrettyJSONHandler with canonical logger standard options,
-// formatting each JSON log record across multiple lines with 2-space indentation.
+// formatting each JSON log record across multiple lines with 2-space indentation and
+// ANSI syntax coloring enabled by default.
 // It is a drop-in local development replacement for NewJSONHandler.
 func NewPrettyJSONHandler(w io.Writer, opts *slog.HandlerOptions) *PrettyJSONHandler {
 	pw := &prettyJSONWriter{
@@ -126,6 +295,15 @@ func (h *PrettyJSONHandler) WithIndent(prefix, indent string) *PrettyJSONHandler
 	h.writer.mu.Lock()
 	h.writer.prefix = prefix
 	h.writer.indent = indent
+	h.writer.mu.Unlock()
+	return h
+}
+
+// WithNoColor disables or enables ANSI syntax coloring on the PrettyJSONHandler
+// and returns the receiver for chaining.
+func (h *PrettyJSONHandler) WithNoColor(noColor bool) *PrettyJSONHandler {
+	h.writer.mu.Lock()
+	h.writer.noColor = noColor
 	h.writer.mu.Unlock()
 	return h
 }
