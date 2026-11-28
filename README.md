@@ -560,7 +560,9 @@ Use `LoopRollup` (or `LoopRollupWithOptions`) when you want the entire loop summ
 ```go
 func (s catalogService) SyncBatch(ctx context.Context, itemIDs []string) error {
     return clog.LoopRollupWithOptions(ctx, "catalogService.syncItem", itemIDs, clog.LoopOptions{
+        Concurrency: 8,     // Bounded worker pool (<= 1 runs sequentially on the caller goroutine)
         MaxFailures: 5,     // Retain full FieldBag snapshots for at most 5 failed items (default: 10)
+        MaxWarnings: 5,     // Retain snapshots for at most 5 non-failed warning items (default: 10)
         StopOnError: false, // Continue processing remaining items on error (returns errors.Join)
     }, func(iterCtx context.Context, i int, itemID string) error {
         // iterCtx has an isolated child FieldBag; fields never collide across iterations

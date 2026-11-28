@@ -11,7 +11,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -543,4 +545,209 @@ func TestLoopEmit_StopOnError(t *testing.T) {
 	assert.Equal(t, float64(2), summary["total"])
 	assert.Equal(t, float64(1), summary["succeeded"])
 	assert.Equal(t, float64(1), summary["failed"])
+}
+
+
+func TestLoopRollup_WarningRollupEscalatesParentAndCapsSamples(t *testing.T) {
+	var buf bytes.Buffer
+	slog.SetDefault(slog.New(NewJSONHandler(&buf, nil)))
+
+	items := []string{"itm_0", "itm_1", "itm_2", "itm_3", "itm_4", "itm_5"}
+
+	err := Run(t.Context(), "sync-items", func(ctx context.Context) error {
+		_ = LoopRollupWithOptions(ctx, "itemService.syncItem", items, LoopOptions{
+			MaxWarnings: 2,
+		}, func(iterCtx context.Context, i int, itemID string) error {
+			WithGroupField(iterCtx, "item", "itemId", itemID)
+			switch i {
+			case 1, 2, 4:
+				WithGroupField(iterCtx, "item", "warning", "incomplete upstream payload")
+				return nil
+			case 5:
+				// Both warns and fails: captured in failures, counted in warned, not duplicated in warningSamples.
+				WithGroupField(iterCtx, "item", "warning", "retrying failed item")
+				return errors.New("db write timeout")
+			default:
+				return nil
+			}
+		})
+		return nil
+	})
+	require.NoError(t, err)
+
+	var line map[string]any
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &line))
+	assert.Equal(t, "WARN", line["level"])
+	assert.Equal(t, "sync-items-success", line["message"])
+
+	rollup := line["itemService"].(map[string]any)["syncItem"].(map[string]any)
+	assert.Equal(t, float64(6), rollup["total"])
+	assert.Equal(t, float64(5), rollup["succeeded"])
+	assert.Equal(t, float64(1), rollup["failed"])
+	assert.Equal(t, float64(4), rollup["warned"])
+	assert.Equal(t, loopWarningMessage, rollup["warning"])
+	assert.Equal(t, float64(1), rollup["omittedWarnings"])
+
+	samples, ok := rollup["warningSamples"].([]any)
+	require.True(t, ok)
+	require.Len(t, samples, 2)
+	assert.Equal(t, float64(1), samples[0].(map[string]any)["index"])
+	assert.Equal(t, float64(2), samples[1].(map[string]any)["index"])
+}
+
+func TestLoopRollup_BoundedConcurrencyAndDeterministicOrder(t *testing.T) {
+	var buf bytes.Buffer
+	slog.SetDefault(slog.New(NewJSONHandler(&buf, nil)))
+
+	const totalItems = 24
+	const maxConc = 6
+	items := make([]int, totalItems)
+	for i := range items {
+		items[i] = i
+	}
+
+	var inFlight atomic.Int32
+	var peakInFlight atomic.Int32
+
+	start := time.Now()
+	err := Run(t.Context(), "parallel-tick", func(ctx context.Context) error {
+		return LoopRollupWithOptions(ctx, "sessionService.processSession", items, LoopOptions{
+			Concurrency: maxConc,
+			MaxFailures: 2,
+			MaxWarnings: 2,
+		}, func(iterCtx context.Context, i int, val int) error {
+			cur := inFlight.Add(1)
+			for {
+				prev := peakInFlight.Load()
+				if cur <= prev || peakInFlight.CompareAndSwap(prev, cur) {
+					break
+				}
+			}
+			defer inFlight.Add(-1)
+
+			WithGroupField(iterCtx, "session", "sessionId", fmt.Sprintf("ses_%d", val))
+
+			// Make lower-index failures finish slower than higher-index failures to verify deterministic lowest-index retention.
+			switch i {
+			case 2:
+				time.Sleep(45 * time.Millisecond)
+				return fmt.Errorf("err_%d", i)
+			case 5:
+				time.Sleep(35 * time.Millisecond)
+				return fmt.Errorf("err_%d", i)
+			case 9:
+				time.Sleep(5 * time.Millisecond)
+				return fmt.Errorf("err_%d", i)
+			case 3:
+				time.Sleep(30 * time.Millisecond)
+				WithGroupField(iterCtx, "session", "warning", "slow warning")
+				return nil
+			case 7, 11:
+				time.Sleep(5 * time.Millisecond)
+				WithGroupField(iterCtx, "session", "warning", "fast warning")
+				return nil
+			default:
+				time.Sleep(20 * time.Millisecond)
+				return nil
+			}
+		})
+	})
+	elapsed := time.Since(start)
+	require.Error(t, err)
+	assert.Equal(t, "err_2\nerr_5\nerr_9", err.Error())
+	assert.LessOrEqual(t, peakInFlight.Load(), int32(maxConc))
+	assert.GreaterOrEqual(t, peakInFlight.Load(), int32(2))
+	// Sequential would take >500ms; 6 workers finish well under 350ms.
+	assert.Less(t, elapsed, 350*time.Millisecond)
+
+	var line map[string]any
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &line))
+	rollup := line["sessionService"].(map[string]any)["processSession"].(map[string]any)
+	assert.Equal(t, float64(totalItems), rollup["total"])
+	assert.Equal(t, float64(21), rollup["succeeded"])
+	assert.Equal(t, float64(3), rollup["failed"])
+	assert.Equal(t, float64(1), rollup["omittedFailures"])
+	assert.Contains(t, rollup, "wallDurationMs")
+
+	failures := rollup["failures"].([]any)
+	require.Len(t, failures, 2)
+	assert.Equal(t, float64(2), failures[0].(map[string]any)["index"])
+	assert.Equal(t, float64(5), failures[1].(map[string]any)["index"])
+
+	warnSamples := rollup["warningSamples"].([]any)
+	require.Len(t, warnSamples, 2)
+	assert.Equal(t, float64(3), warnSamples[0].(map[string]any)["index"])
+	assert.Equal(t, float64(7), warnSamples[1].(map[string]any)["index"])
+	assert.Equal(t, float64(1), rollup["omittedWarnings"])
+}
+
+func TestLoopRollup_ConcurrentStopOnErrorAndPanicRecovery(t *testing.T) {
+	var buf bytes.Buffer
+	slog.SetDefault(slog.New(NewJSONHandler(&buf, nil)))
+
+	items := make([]int, 20)
+	for i := range items {
+		items[i] = i
+	}
+
+	var executed atomic.Int32
+	err := Run(t.Context(), "concurrent-stop", func(ctx context.Context) error {
+		return LoopRollupWithOptions(ctx, "worker.exec", items, LoopOptions{
+			Concurrency: 3,
+			StopOnError: true,
+		}, func(iterCtx context.Context, i int, _ int) error {
+			executed.Add(1)
+			if i == 1 {
+				panic("worker kaboom")
+			}
+			select {
+			case <-iterCtx.Done():
+				return iterCtx.Err()
+			case <-time.After(60 * time.Millisecond):
+				return nil
+			}
+		})
+	})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), `panic in "worker.exec": worker kaboom`)
+	assert.Less(t, int(executed.Load()), len(items))
+
+	var line map[string]any
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &line))
+	rollup := line["worker"].(map[string]any)["exec"].(map[string]any)
+	assert.GreaterOrEqual(t, rollup["failed"].(float64), float64(1))
+}
+
+func TestLoopEmit_BoundedConcurrency(t *testing.T) {
+	var buf bytes.Buffer
+	slog.SetDefault(slog.New(NewJSONHandler(&buf, nil)))
+
+	items := []string{"ord_0", "ord_1", "ord_2", "ord_3", "ord_4", "ord_5"}
+
+	err := Run(t.Context(), "concurrent-emit", func(ctx context.Context) error {
+		WithGroupField(ctx, "actor", "requestorId", "usr_admin")
+		return LoopEmitWithOptions(ctx, "emit-item", items, LoopOptions{
+			Concurrency: 3,
+		}, func(iterCtx context.Context, i int, orderID string) error {
+			WithGroupField(iterCtx, "request", "orderId", orderID)
+			time.Sleep(10 * time.Millisecond)
+			if i == 4 {
+				return errors.New("delivery timeout")
+			}
+			return nil
+		})
+	})
+	require.Error(t, err)
+
+	rawLines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	require.Len(t, rawLines, len(items)+1)
+
+	var parentLine map[string]any
+	require.NoError(t, json.Unmarshal([]byte(rawLines[len(rawLines)-1]), &parentLine))
+	assert.Equal(t, "concurrent-emit-failure", parentLine["message"])
+	summary := parentLine["emit-item"].(map[string]any)
+	assert.Equal(t, float64(6), summary["total"])
+	assert.Equal(t, float64(5), summary["succeeded"])
+	assert.Equal(t, float64(1), summary["failed"])
+	assert.Contains(t, summary, "wallDurationMs")
 }
