@@ -123,33 +123,42 @@ func (b *FieldBag) getLogger() *slog.Logger {
 // ensurePath navigates or creates nested maps for a dot-separated group path.
 // Returns the deepest map. Caller must hold b.mu.
 func (b *FieldBag) ensurePath(path string) Groups {
-	if b.groups == nil {
-		b.groups = make(Groups)
-	}
+	parts, depth := splitGroupPath(path)
+	return b.ensureParts(parts[:depth])
+}
 
-	current := b.groups
+func splitGroupPath(path string) (parts [maxGroupDepth]string, depth uint8) {
 	rest := path
-	for range maxGroupDepth {
+	for depth < maxGroupDepth {
 		part, after, found := strings.Cut(rest, ".")
 		if part != "" {
-			if existing, ok := current[part]; ok {
-				if m, ok := existing.(Groups); ok {
-					current = m
-				} else {
-					next := make(Groups)
-					current[part] = next
-					current = next
-				}
-			} else {
-				next := make(Groups)
-				current[part] = next
-				current = next
-			}
+			parts[depth] = part
+			depth++
 		}
 		if !found {
 			break
 		}
 		rest = after
+	}
+	return parts, depth
+}
+
+func (b *FieldBag) ensureParts(parts []string) Groups {
+	if b.groups == nil {
+		b.groups = make(Groups)
+	}
+
+	current := b.groups
+	for _, part := range parts {
+		if existing, ok := current[part]; ok {
+			if m, ok := existing.(Groups); ok {
+				current = m
+				continue
+			}
+		}
+		next := make(Groups)
+		current[part] = next
+		current = next
 	}
 	return current
 }
@@ -246,9 +255,13 @@ func (b *FieldBag) SetMany(fields Fields) {
 // The group parameter supports dot-separated paths (e.g. "db.getCampaignById")
 // for nesting up to 3 levels deep.
 func (b *FieldBag) setGroup(group, key string, value any) {
+	parts, depth := splitGroupPath(group)
+	if depth == 0 {
+		return
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	target := b.ensurePath(group)
+	target := b.ensureParts(parts[:depth])
 	target[key] = value
 }
 
@@ -256,9 +269,16 @@ func (b *FieldBag) setGroup(group, key string, value any) {
 // The group parameter supports dot-separated paths (e.g. "db.getCampaignById")
 // for nesting up to 3 levels deep.
 func (b *FieldBag) setGroupMany(group string, fields Fields) {
+	if len(fields) == 0 {
+		return
+	}
+	parts, depth := splitGroupPath(group)
+	if depth == 0 {
+		return
+	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	target := b.ensurePath(group)
+	target := b.ensureParts(parts[:depth])
 	maps.Copy(target, fields)
 }
 
@@ -459,19 +479,94 @@ func WithGroupFields(ctx context.Context, group string, fields Fields) context.C
 // WithGroupAttrs adds strongly-typed slog.Attr values to a named group in the FieldBag in the context.
 // No-op if no FieldBag is present.
 func WithGroupAttrs(ctx context.Context, group string, attrs ...slog.Attr) context.Context {
+	Group(ctx, group).Attrs(attrs...)
+	return ctx
+}
+
+// GroupScope is a zero-allocation handle bound to a named group path on a FieldBag.
+// Its zero value is valid and acts as a no-op.
+type GroupScope struct {
+	bag   *FieldBag
+	parts [maxGroupDepth]string
+	depth uint8
+}
+
+// Group binds a GroupScope to the dot-separated group path (up to 3 levels deep,
+// e.g. "fireteamService.startSessions") on ctx's FieldBag.
+//
+// Binding is lazy: no group object is created in the FieldBag until a field is written,
+// so an early return before any write never emits an empty group. If ctx carries no
+// FieldBag or group has no non-empty segments, all methods on the returned GroupScope
+// are safe no-ops.
+func Group(ctx context.Context, group string) GroupScope {
 	bag := BagFromContext(ctx)
-	if bag == nil || len(attrs) == 0 {
-		return ctx
+	if bag == nil {
+		return GroupScope{}
 	}
-	bag.mu.Lock()
-	defer bag.mu.Unlock()
-	target := bag.ensurePath(group)
+	parts, depth := splitGroupPath(group)
+	if depth == 0 {
+		return GroupScope{}
+	}
+	return GroupScope{
+		bag:   bag,
+		parts: parts,
+		depth: depth,
+	}
+}
+
+// Set adds a single field to the group and returns g for optional chaining.
+// No-op if no FieldBag is bound.
+func (g GroupScope) Set(key string, value any) GroupScope {
+	if g.bag == nil {
+		return g
+	}
+	g.bag.mu.Lock()
+	defer g.bag.mu.Unlock()
+	target := g.bag.ensureParts(g.parts[:g.depth])
+	target[key] = value
+	return g
+}
+
+// Fields adds multiple fields to the group and returns g for optional chaining.
+// No-op if no FieldBag is bound or fields is empty.
+func (g GroupScope) Fields(fields Fields) GroupScope {
+	if g.bag == nil || len(fields) == 0 {
+		return g
+	}
+	g.bag.mu.Lock()
+	defer g.bag.mu.Unlock()
+	target := g.bag.ensureParts(g.parts[:g.depth])
+	maps.Copy(target, fields)
+	return g
+}
+
+// Attrs adds strongly-typed slog.Attr values to the group and returns g for optional chaining.
+// No-op if no FieldBag is bound or attrs has no non-empty keys.
+func (g GroupScope) Attrs(attrs ...slog.Attr) GroupScope {
+	if g.bag == nil || len(attrs) == 0 {
+		return g
+	}
+	g.bag.mu.Lock()
+	defer g.bag.mu.Unlock()
+	var target Groups
 	for _, a := range attrs {
 		if a.Key != "" {
+			if target == nil {
+				target = g.bag.ensureParts(g.parts[:g.depth])
+			}
 			target[a.Key] = a.Value
 		}
 	}
-	return ctx
+	return g
+}
+
+// DurationMs records elapsed milliseconds since start under the "durationMs" key
+// and returns g for optional chaining. No-op if no FieldBag is bound.
+func (g GroupScope) DurationMs(start time.Time) GroupScope {
+	if g.bag == nil {
+		return g
+	}
+	return g.Set("durationMs", time.Since(start).Milliseconds())
 }
 
 // WithMessage overrides the canonical log line message string in the context's FieldBag.

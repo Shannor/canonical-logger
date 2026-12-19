@@ -17,7 +17,7 @@ For AI agents and automated coding workflows, see [AGENTS.md](AGENTS.md) for str
 - **100% Zero-Dependency Standard Library Core**: Built directly on Go's `log/slog`, `context`, and `net/http` with **zero external runtime dependencies** in `go.mod`.
 - **Composable Ports for Any Framework**: Exposes `RegisterContextResolver`, `HasGroup`, `HasWarning`, and `SetErrorFormatter` so you can wire any HTTP router (`net/http`, Gin, Echo, Fiber), OpenAPI generator (`oapi-codegen`), RPC server (gRPC), tracer, or cloud SDK (`io.Writer`) in ~25 lines of code (see [Building Custom Adapters & Writers (`docs/adapters/`)](docs/adapters/README.md)).
 - **Single Structured Event**: One log entry per request with complete operational, business, and error context.
-- **Hierarchical Groups**: Organize context cleanly using nested JSON objects with dot-separated paths (e.g. `clog.WithGroupField(ctx, "db.getOrder", "rows", 1)`).
+- **Hierarchical Groups & Scoped Handles**: Organize context cleanly using nested JSON objects with dot-separated paths up to 3 levels deep via `clog.Group(ctx, "orderService.checkout")` (zero-allocation scoped handle for multi-step methods) or one-shot `clog.WithGroupField(s)`.
 - **Strongly-Typed `slog.Attr` & `LogValuer` Support**: Fast-path `WithAttrs` and `WithGroupAttrs` helpers plus automatic `slog.LogValuer` evaluation for custom type serialization and PII redaction.
 - **Standard `net/http` Handler Wrapper**: Built-in `HTTPHandler` compatible with Go 1.22+ `http.ServeMux`, Chi, Gorilla Mux, and any `http.Handler`.
 - **Shadow-Proof Unit-of-Work Result Tracking**: Outcomes are derived from return values via `clog.Run`, `clog.RunValue`, `clog.RunFunc`, `clog.HTTPHandler`, and `clog.Go`—ergonomically shaped like `errgroup.Go` or `db.RunInTx(ctx, func(ctx) error)`. Returning `nil` records `<event>-success`; returning an error or panicking records `<event>-failure` while preserving every field accumulated before the error, so `:=` shadowing can never log a false success. Failures are sticky.
@@ -77,9 +77,9 @@ For standard CRUD backend applications (Middleware -> Handler -> Service -> DAO)
 | Layer | Functions Permitted | Recommended Group Name | Purpose & Invariants |
 | --- | --- | --- | --- |
 | **Middleware** | Custom HTTP / router / RPC / Auth middlewares ([`docs/adapters/`](docs/adapters/README.md)) | `actor` / root | Emits transport root fields (`status`, `method`, `path`, `ip`, `latency`, `user-agent`, `traceId`, `spanId`) and identity context (`actor`). |
-| **Boundary (API / Webhooks)** | `HTTPHandler()`, `Run()`, `RunValue()`, `WithGroupFields()`, `WithGroupAttrs()` | `request` | Owns the canonical event name (`-success` / `-failure`), adds request input parameters & query filters (`request`). |
-| **Service Layer** | `WithGroupFields()`, `WithGroupField()`, `WithGroupAttrs()` | `<serviceName>.<methodName>` | Records business execution details. **MUST NOT** set event names or touch the `"error"` group. Returns standard Go errors. |
-| **DAO / DB Layer** | `WithGroupFields()`, `WithGroupField()`, `WithGroupAttrs()` | `<daoName>.<methodName>` or `db.<methodName>` | Records query metadata (`table`, `rowsReturned`, `durationMs`). **MUST NOT** set event names or touch `"error"`. Returns standard Go errors. |
+| **Boundary (API / Webhooks)** | `HTTPHandler()`, `Run()`, `RunValue()`, `Group()`, `WithGroupFields()`, `WithGroupAttrs()` | `request` | Owns the canonical event name (`-success` / `-failure`), adds request input parameters & query filters (`request`). |
+| **Service Layer** | `Group()`, `WithGroupFields()`, `WithGroupField()`, `WithGroupAttrs()` | `<serviceName>.<methodName>` | Records business execution details. **MUST NOT** set event names or touch the `"error"` group. Returns standard Go errors. |
+| **DAO / DB Layer** | `Group()`, `WithGroupFields()`, `WithGroupField()`, `WithGroupAttrs()` | `<daoName>.<methodName>` or `db.<methodName>` | Records query metadata (`table`, `rowsReturned`, `durationMs`). **MUST NOT** set event names or touch `"error"`. Returns standard Go errors. |
 | **Background / Cron** | `clog.Go()`, `clog.RunFunc()`, `clog.Run()` | `job` / `request` | Spawns isolated execution contexts with independent FieldBags, correlates with parent snapshots, and recovers from panics. |
 
 ---
@@ -200,22 +200,21 @@ mux.Handle("POST /checkout", clog.HTTPHandler("checkout-order", api.Checkout))
 
 ### 2. Service Layer (Business Execution)
 
-The service method performs business logic, enriches its group `<serviceName>.<methodName>`, and returns standard errors:
+The service method binds a zero-allocation `clog.Group` handle to `<serviceName>.<methodName>` so it can enrich inputs up front (preserving context on early error returns) and attach outputs later without repeating the group name:
 
 ```go
 func (s orderService) Checkout(ctx context.Context, req CheckoutRequest) (*models.Order, error) {
+    log := clog.Group(ctx, "orderService.checkout").
+        Set("discountApplied", req.PromoCode != "")
+
     order, err := s.dao.CreateOrder(ctx, req)
     if err != nil {
         // Wrap and return error standardly; DO NOT populate the "error" group
         return nil, fmt.Errorf("orderService.Checkout: %w", err)
     }
 
-    // Enrich service group
-    clog.WithGroupFields(ctx, "orderService.checkout", clog.Fields{
-        "orderId":         order.ID,
-        "totalCents":      order.TotalCents,
-        "discountApplied": req.PromoCode != "",
-    })
+    log.Set("orderId", order.ID).
+        Set("totalCents", order.TotalCents)
 
     return order, nil
 }
@@ -223,7 +222,7 @@ func (s orderService) Checkout(ctx context.Context, req CheckoutRequest) (*model
 
 ### 3. DAO Layer (Database / Storage Execution)
 
-The DAO method queries the database, records execution metrics in `<daoName>.<methodName>`, and returns standard errors:
+The DAO method queries the database, records execution metrics and elapsed time in `<daoName>.<methodName>`, and returns standard errors:
 
 ```go
 func (d orderDAO) CreateOrder(ctx context.Context, req CheckoutRequest) (*models.Order, error) {
@@ -236,12 +235,10 @@ func (d orderDAO) CreateOrder(ctx context.Context, req CheckoutRequest) (*models
 
     err := d.db.WithContext(ctx).Create(order).Error
 
-    // Enrich DAO group
-    clog.WithGroupFields(ctx, "orderDAO.create", clog.Fields{
-        "table":      "orders",
-        "rows":       1,
-        "durationMs": time.Since(start).Milliseconds(),
-    })
+    clog.Group(ctx, "orderDAO.create").
+        Set("table", "orders").
+        Set("rows", 1).
+        DurationMs(start)
 
     if err != nil {
         return nil, fmt.Errorf("orderDAO.CreateOrder: %w", err)
@@ -422,6 +419,17 @@ clog.WithGroupAttrs(ctx, "orderService.checkout",
     slog.String("orderId", "ord_123"),
     slog.Int64("durationMs", 18),
 )
+
+// Bind a zero-allocation GroupScope when enriching a group across multiple stages
+log := clog.Group(ctx, "fireteamService.startSessions").
+    Set("actorUserId", actorID).
+    Set("requestedCount", len(targets))
+// ... validation & normalization ...
+log.Fields(clog.Fields{
+    "uniquePairCount":  len(normalized),
+    "nonSelfUserCount": nonSelfCount,
+})
+log.DurationMs(start)
 
 // Override the default canonical message ("canonical-log-line")
 clog.WithMessage(ctx, "custom-event-message")

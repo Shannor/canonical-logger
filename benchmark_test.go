@@ -294,6 +294,37 @@ func BenchmarkAccumulation(b *testing.B) {
 		}
 	})
 
+	b.Run("Group_ScopedHandle_Set", func(b *testing.B) {
+		ctx := NewContext(context.Background())
+		b.ReportAllocs()
+		for b.Loop() {
+			g := Group(ctx, "orderService.checkout")
+			g.Set("orderId", "ord_789")
+			g.Set("tier", "premium")
+		}
+	})
+
+	b.Run("Group_ScopedHandle_Attrs", func(b *testing.B) {
+		ctx := NewContext(context.Background())
+		b.ReportAllocs()
+		for b.Loop() {
+			Group(ctx, "orderService.checkout").Attrs(
+				slog.String("orderId", "ord_789"),
+				slog.Int64("totalCents", 4999),
+			)
+		}
+	})
+
+	b.Run("NoOp_GroupScope", func(b *testing.B) {
+		bgCtx := context.Background()
+		b.ReportAllocs()
+		for b.Loop() {
+			Group(bgCtx, "orderService.checkout").
+				Set("orderId", "ord_789").
+				Attrs(slog.Int64("totalCents", 4999))
+		}
+	})
+
 	b.Run("Group_WithGroupField_LogValuer", func(b *testing.B) {
 		ctx := NewContext(context.Background())
 		valuer := benchLogValuer{

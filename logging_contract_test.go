@@ -93,6 +93,30 @@ func TestLoggingContract_APIEquivalence(t *testing.T) {
 		recordResult(ctx, "checkout-order", nil)
 	}
 
+	populateViaGroupScope := func(ctx context.Context) {
+		WithAttrs(ctx,
+			slog.String("traceId", "d4cda95b652f4a1592b449d5929fda1b"),
+			slog.String("spanId", "6e0c63257de34c92"),
+			slog.Int("attempt", 2),
+			slog.Bool("cached", false),
+		)
+		Group(ctx, "actor").
+			Set("userId", "usr_123").
+			Set("tier", "premium")
+
+		Group(ctx, "orderService.checkout").Fields(Fields{
+			"orderId":    "ord_789",
+			"totalCents": int64(4999),
+		})
+		Group(ctx, "orderService.validate").Attrs(slog.Bool("valid", true))
+
+		Group(ctx, "db.orders.insert").Attrs(
+			slog.String("table", "orders"),
+			slog.Int64("durationMs", 4),
+		)
+		recordResult(ctx, "checkout-order", nil)
+	}
+
 	ctxSingle := NewContext(context.Background())
 	populateViaSingleFields(ctxSingle)
 	outSingle := captureEvent(t, BagFromContext(ctxSingle))
@@ -105,13 +129,19 @@ func TestLoggingContract_APIEquivalence(t *testing.T) {
 	populateViaAttrs(ctxAttrs)
 	outAttrs := captureEvent(t, BagFromContext(ctxAttrs))
 
+	ctxScope := NewContext(context.Background())
+	populateViaGroupScope(ctxScope)
+	outScope := captureEvent(t, BagFromContext(ctxScope))
+
 	// Remove dynamic timestamp before comparing full JSON maps
 	delete(outSingle, "time")
 	delete(outMap, "time")
 	delete(outAttrs, "time")
+	delete(outScope, "time")
 
 	assert.Equal(t, outSingle, outMap, "WithFields/WithGroupFields must match WithField/WithGroupField output")
 	assert.Equal(t, outSingle, outAttrs, "WithAttrs/WithGroupAttrs must match WithField/WithGroupField output")
+	assert.Equal(t, outSingle, outScope, "Group/GroupScope must match WithField/WithGroupField output")
 
 	// Explicitly assert every expected key and nested group exists
 	assert.Equal(t, "checkout-order-success", outSingle["message"])
@@ -389,15 +419,24 @@ func TestAllocations(t *testing.T) {
 	}
 
 	t.Run("NoOp_ContextCalls_ZeroAllocs", func(t *testing.T) {
+		now := time.Now()
 		allocs := testing.AllocsPerRun(100, func() {
 			_ = BagFromContext(bgCtx)
 			WithField(bgCtx, "k", "v")
 			WithGroupField(bgCtx, "a.b.c", "k", "v")
 			WithAttrs(bgCtx, slog.String("k", "v"))
 			WithGroupAttrs(bgCtx, "a.b.c", slog.String("k", "v"))
+			Group(bgCtx, "a.b.c").Set("k", "v").Attrs(slog.String("k", "v")).DurationMs(now)
 			recordResult(bgCtx, "op", nil)
 		})
 		assert.Equal(t, float64(0), allocs, "no-op calls without FieldBag must not allocate")
+	})
+
+	t.Run("GroupScope_ExistingPath_ZeroAllocs", func(t *testing.T) {
+		allocs := testing.AllocsPerRun(100, func() {
+			Group(ctx, "orderService.checkout").Set("orderId", "ord_789")
+		})
+		assert.Equal(t, float64(0), allocs, "Group + Set on an existing dot-path must not allocate")
 	})
 
 	t.Run("BagFromContext_Direct_ZeroAllocs", func(t *testing.T) {

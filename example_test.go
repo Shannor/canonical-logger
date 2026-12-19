@@ -178,3 +178,33 @@ func ExampleLoopEmit() {
 	//   }
 	// }
 }
+
+func ExampleGroup() {
+	handler := clog.NewPrettyJSONHandler(os.Stdout, &slog.HandlerOptions{
+		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+			if len(groups) == 0 && (a.Key == slog.TimeKey || a.Key == "latency") {
+				return slog.Attr{}
+			}
+			return a
+		},
+	}).WithNoColor(true)
+	slog.SetDefault(slog.New(handler))
+
+	_ = clog.Run(context.Background(), "start-sessions", func(ctx context.Context) error {
+		log := clog.Group(ctx, "fireteamService.startSessions")
+		log.Set("uniquePairCount", 2)
+		return nil
+	})
+
+	// Output:
+	// {
+	//   "level": "INFO",
+	//   "message": "start-sessions-success",
+	//   "job": "start-sessions",
+	//   "fireteamService": {
+	//     "startSessions": {
+	//       "uniquePairCount": 2
+	//     }
+	//   }
+	// }
+}
