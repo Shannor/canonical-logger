@@ -8,6 +8,7 @@ import (
 	"log/slog"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -420,12 +421,17 @@ func TestFieldBag_NestedGroup_EdgeCase_EmptySegments(t *testing.T) {
 	bag.setGroup(".db.method", "k1", "v1")
 	bag.setGroup("db.method.", "k2", "v2")
 	bag.setGroup("db..method", "k3", "v3")
+	bag.setGroup(".db..method.sub", "k4", "v4")
 
 	got := bag.getGroup("db.method")
 	require.NotNil(t, got)
 	assert.Equal(t, "v1", got["k1"])
 	assert.Equal(t, "v2", got["k2"])
 	assert.Equal(t, "v3", got["k3"])
+
+	sub := bag.getGroup("db.method.sub")
+	require.NotNil(t, sub)
+	assert.Equal(t, "v4", sub["k4"])
 }
 
 func TestFieldBag_NestedGroup_ConcurrentWrites(t *testing.T) {
@@ -537,4 +543,205 @@ func TestRegisterContextResolver(t *testing.T) {
 	out := captureEvent(t, got)
 	assert.Equal(t, "custom-adapter", out["resolvedVia"])
 	assert.Equal(t, float64(123), out["addedField"])
+}
+
+func TestGroup_LazyBinding_NoEmptyGroupOnEarlyExit(t *testing.T) {
+	ctx := NewContext(t.Context())
+	bag := BagFromContext(ctx)
+
+	g := Group(ctx, "fireteamService.startSessions")
+	g.Fields(nil)
+	g.Fields(Fields{})
+	g.Attrs()
+	g.Attrs(slog.Attr{})
+	_ = g.Group("normalize")
+
+	assert.False(t, bag.HasGroup("fireteamService"))
+	out := captureEvent(t, bag)
+	assert.NotContains(t, out, "fireteamService")
+}
+
+func TestGroup_NoBagAndZeroValue_NoOp(t *testing.T) {
+	now := time.Now()
+
+	var zero GroupScope
+	zero.Set("k", "v").
+		Fields(Fields{"a": 1}).
+		Attrs(slog.String("b", "x")).
+		Group("nested").
+		DurationMs(now)
+
+	noBag := Group(t.Context(), "fireteamService.startSessions")
+	noBag.Set("k", "v").
+		Fields(Fields{"a": 1}).
+		Attrs(slog.String("b", "x")).
+		Group("nested").
+		DurationMs(now)
+}
+
+func TestGroup_IncrementalStagesAndEarlyReturnPreservation(t *testing.T) {
+	runAttempt := func(targetCount int) map[string]any {
+		ctx := NewContext(t.Context())
+		_ = Run(ctx, "start-sessions", func(ctx context.Context) error {
+			g := Group(ctx, "fireteamService.startSessions").
+				Set("actorUserId", "usr_42").
+				Set("requestedCount", targetCount).
+				Set("trackComp", true)
+
+			if targetCount > 4 {
+				return assert.AnError
+			}
+
+			g.Fields(Fields{
+				"uniquePairCount":  targetCount,
+				"nonSelfUserCount": targetCount - 1,
+			})
+			g.Attrs(slog.Int("createdCount", targetCount))
+			return nil
+		})
+		return captureEvent(t, BagFromContext(ctx))
+	}
+
+	failedOut := runAttempt(10)
+	assert.Equal(t, "start-sessions-failure", failedOut["message"])
+	failedSvc := failedOut["fireteamService"].(map[string]any)["startSessions"].(map[string]any)
+	assert.Equal(t, "usr_42", failedSvc["actorUserId"])
+	assert.Equal(t, float64(10), failedSvc["requestedCount"])
+	assert.Equal(t, true, failedSvc["trackComp"])
+	assert.NotContains(t, failedSvc, "uniquePairCount")
+
+	okOut := runAttempt(3)
+	assert.Equal(t, "start-sessions-success", okOut["message"])
+	okSvc := okOut["fireteamService"].(map[string]any)["startSessions"].(map[string]any)
+	assert.Equal(t, "usr_42", okSvc["actorUserId"])
+	assert.Equal(t, float64(3), okSvc["requestedCount"])
+	assert.Equal(t, float64(3), okSvc["uniquePairCount"])
+	assert.Equal(t, float64(2), okSvc["nonSelfUserCount"])
+	assert.Equal(t, float64(3), okSvc["createdCount"])
+}
+
+func TestGroup_NestedGroup_ValueSemanticsAndDepthCap(t *testing.T) {
+	ctx := NewContext(t.Context())
+
+	svc := Group(ctx, ".fireteamService.")
+	start := svc.Group("startSessions")
+	norm := start.Group(".normalize.")
+	capped := norm.Group("extra.ignored")
+
+	svc.Set("version", "v2")
+	start.Fields(Fields{"requestedCount": 3})
+	norm.Set("deduped", true)
+	capped.Set("truncatedIntoLevel3", "yes")
+
+	out := captureEvent(t, BagFromContext(ctx))
+	ft := out["fireteamService"].(map[string]any)
+	assert.Equal(t, "v2", ft["version"])
+
+	ss := ft["startSessions"].(map[string]any)
+	assert.Equal(t, float64(3), ss["requestedCount"])
+
+	nm := ss["normalize"].(map[string]any)
+	assert.Equal(t, true, nm["deduped"])
+	assert.Equal(t, "yes", nm["truncatedIntoLevel3"])
+	assert.NotContains(t, nm, "extra")
+}
+
+func TestGroup_DurationMs(t *testing.T) {
+	ctx := NewContext(t.Context())
+	start := time.Now().Add(-25 * time.Millisecond)
+
+	Group(ctx, "sessionDAO.insert").
+		Set("table", "sessions").
+		DurationMs(start)
+
+	got := BagFromContext(ctx).getGroup("sessionDAO.insert")
+	require.NotNil(t, got)
+	assert.Equal(t, "sessions", got["table"])
+	dur, ok := got["durationMs"].(int64)
+	require.True(t, ok)
+	assert.GreaterOrEqual(t, dur, int64(20))
+}
+
+func TestGroup_ConcurrentWrites(t *testing.T) {
+	ctx := NewContext(t.Context())
+	shared := Group(ctx, "fireteamService.startSessions")
+
+	var wg sync.WaitGroup
+	for n := range 64 {
+		wg.Go(func() {
+			shared.Set("lastWriter", n)
+			Group(ctx, "fireteamService").Group("worker").Set("active", true)
+		})
+	}
+	wg.Wait()
+
+	out := captureEvent(t, BagFromContext(ctx))
+	ft := out["fireteamService"].(map[string]any)
+	assert.Contains(t, ft["startSessions"].(map[string]any), "lastWriter")
+	assert.Equal(t, true, ft["worker"].(map[string]any)["active"])
+}
+
+func TestGroup_EmptyGroupPath_NoOpUntilChildGroup(t *testing.T) {
+	ctx := NewContext(t.Context())
+	bag := BagFromContext(ctx)
+
+	empty := Group(ctx, "")
+	dots := Group(ctx, "...")
+
+	empty.Set("error", "must-not-escalate").
+		Fields(Fields{"k": "v"}).
+		Attrs(slog.String("a", "b")).
+		DurationMs(time.Now())
+	dots.Set("rootLeak", true)
+	WithGroupField(ctx, "", "error", "must-not-escalate")
+	WithGroupFields(ctx, "...", Fields{"k": "v"})
+	WithGroupAttrs(ctx, "", slog.String("a", "b"))
+
+	assert.False(t, bag.HasGroup("error"))
+	outEmpty := captureEvent(t, bag)
+	assert.NotContains(t, outEmpty, "error")
+	assert.NotContains(t, outEmpty, "k")
+	assert.NotContains(t, outEmpty, "a")
+	assert.NotContains(t, outEmpty, "rootLeak")
+
+	empty.Group("fireteamService.startSessions").Fields(Fields{"requestedCount": 4})
+	outChild := captureEvent(t, bag)
+	ft := outChild["fireteamService"].(map[string]any)["startSessions"].(map[string]any)
+	assert.Equal(t, float64(4), ft["requestedCount"])
+}
+
+func TestGroup_EmptySegmentParityWithContextHelpers(t *testing.T) {
+	const path = "db..query.stats"
+
+	captureWithoutTime := func(populate func(ctx context.Context)) map[string]any {
+		ctx := NewContext(t.Context())
+		populate(ctx)
+		out := captureEvent(t, BagFromContext(ctx))
+		delete(out, "time")
+		return out
+	}
+
+	outWithField := captureWithoutTime(func(ctx context.Context) {
+		WithGroupField(ctx, path, "rows", 5)
+	})
+	outWithFields := captureWithoutTime(func(ctx context.Context) {
+		WithGroupFields(ctx, path, Fields{"rows": 5})
+	})
+	outWithAttrs := captureWithoutTime(func(ctx context.Context) {
+		WithGroupAttrs(ctx, path, slog.Int("rows", 5))
+	})
+	outGroup := captureWithoutTime(func(ctx context.Context) {
+		Group(ctx, path).Set("rows", 5)
+	})
+	outGroupChain := captureWithoutTime(func(ctx context.Context) {
+		Group(ctx, ".db.").Group("..query..").Group(".stats.").Set("rows", 5)
+	})
+
+	assert.Equal(t, outWithField, outWithFields)
+	assert.Equal(t, outWithField, outWithAttrs)
+	assert.Equal(t, outWithField, outGroup)
+	assert.Equal(t, outWithField, outGroupChain)
+
+	stats := outGroup["db"].(map[string]any)["query"].(map[string]any)["stats"].(map[string]any)
+	assert.Equal(t, float64(5), stats["rows"])
 }

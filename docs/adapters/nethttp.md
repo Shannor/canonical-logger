@@ -113,7 +113,7 @@ func main() {
 	mux := http.NewServeMux()
 
 	mux.Handle("GET /users/{id}", clog.HTTPHandler("get-user", func(w http.ResponseWriter, r *http.Request) error {
-		clog.WithGroupField(r.Context(), "request", "userId", r.PathValue("id"))
+		clog.Group(r.Context(), "request").Set("userId", r.PathValue("id"))
 		w.WriteHeader(http.StatusOK)
 		_, err := w.Write([]byte(`{"status":"ok"}`))
 		return err

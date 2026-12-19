@@ -176,7 +176,7 @@ func TestRecordResult_FailureIsSticky(t *testing.T) {
 func TestRecordResult_NilErrorWithExistingErrorGroupIsFailure(t *testing.T) {
 	ctx := NewContext(context.Background())
 	// e.g. a router adapter attached framework errors to the "error" group.
-	WithGroupField(ctx, "error", "err", "bind failed")
+	Group(ctx, "error").Set("err", "bind failed")
 	recordResult(ctx, "op", nil)
 	assert.Equal(t, "op-failure", BagFromContext(ctx).Message())
 }
@@ -216,7 +216,7 @@ func TestRun_StandaloneFlushesAndReturnsError(t *testing.T) {
 	var got error
 	lines := captureBackground(t, func() {
 		got = Run(context.Background(), "startup-migrations", func(ctx context.Context) error {
-			WithGroupField(ctx, "db.migrate", "applied", 3)
+			Group(ctx, "db.migrate").Set("applied", 3)
 			_, err := process(ctx)
 			return err
 		})
@@ -246,7 +246,7 @@ func TestRunValue_StandaloneFlushes(t *testing.T) {
 	var gotErr error
 	lines := captureBackground(t, func() {
 		got, gotErr = RunValue(context.Background(), "get-user", func(ctx context.Context) (int, error) {
-			WithGroupField(ctx, "request", "userId", "usr_1")
+			Group(ctx, "request").Set("userId", "usr_1")
 			return 42, nil
 		})
 	})
@@ -315,7 +315,7 @@ func TestRun_NestedOuterOwnsEventAndFailureIsSticky(t *testing.T) {
 // log line when the handler returns.
 func TestHTTPHandler_WithoutMiddlewareStillFlushes(t *testing.T) {
 	h := HTTPHandler("no-bag", func(w http.ResponseWriter, r *http.Request) error {
-		WithGroupField(r.Context(), "request", "tea", true)
+		Group(r.Context(), "request").Set("tea", true)
 		w.WriteHeader(http.StatusTeapot)
 		return errProcess
 	})
@@ -337,7 +337,7 @@ func TestLoopRollup_AllSuccess(t *testing.T) {
 
 	err := Run(t.Context(), "sync-inventory", func(ctx context.Context) error {
 		return LoopRollup(ctx, "inventoryService.processItem", items, func(iterCtx context.Context, i int, itemID string) error {
-			WithGroupFields(iterCtx, "request", Fields{
+			Group(iterCtx, "request").Fields(Fields{
 				"itemId": itemID,
 				"index":  i,
 			})
@@ -376,7 +376,7 @@ func TestLoopRollup_CappedFailuresAndBoundedPayload(t *testing.T) {
 		return LoopRollupWithOptions(ctx, "billingService.chargeItem", items, LoopOptions{
 			MaxFailures: 2,
 		}, func(iterCtx context.Context, i int, itemID string) error {
-			WithGroupFields(iterCtx, "request", Fields{
+			Group(iterCtx, "request").Fields(Fields{
 				"itemId": itemID,
 			})
 			if i == 10 || i == 20 || i == 30 || i == 40 || i == 50 {
@@ -447,10 +447,10 @@ func TestLoopEmit_EmitsCorrelatedLinesAndParentSummary(t *testing.T) {
 	items := []string{"ord_1", "ord_2", "ord_3"}
 
 	err := Run(t.Context(), "fulfill-orders", func(ctx context.Context) error {
-		WithGroupField(ctx, "actor", "requestorId", "usr_admin")
+		Group(ctx, "actor").Set("requestorId", "usr_admin")
 
 		return LoopEmit(ctx, "fulfill-order-item", items, func(iterCtx context.Context, i int, orderID string) error {
-			WithGroupField(iterCtx, "request", "orderId", orderID)
+			Group(iterCtx, "request").Set("orderId", orderID)
 			if i == 1 {
 				return errors.New("warehouse unavailable")
 			}
@@ -558,14 +558,14 @@ func TestLoopRollup_WarningRollupEscalatesParentAndCapsSamples(t *testing.T) {
 		_ = LoopRollupWithOptions(ctx, "itemService.syncItem", items, LoopOptions{
 			MaxWarnings: 2,
 		}, func(iterCtx context.Context, i int, itemID string) error {
-			WithGroupField(iterCtx, "item", "itemId", itemID)
+			itemLog := Group(iterCtx, "item").Set("itemId", itemID)
 			switch i {
 			case 1, 2, 4:
-				WithGroupField(iterCtx, "item", "warning", "incomplete upstream payload")
+				itemLog.Set("warning", "incomplete upstream payload")
 				return nil
 			case 5:
 				// Both warns and fails: captured in failures, counted in warned, not duplicated in warningSamples.
-				WithGroupField(iterCtx, "item", "warning", "retrying failed item")
+				itemLog.Set("warning", "retrying failed item")
 				return errors.New("db write timeout")
 			default:
 				return nil
@@ -625,7 +625,7 @@ func TestLoopRollup_BoundedConcurrencyAndDeterministicOrder(t *testing.T) {
 			}
 			defer inFlight.Add(-1)
 
-			WithGroupField(iterCtx, "session", "sessionId", fmt.Sprintf("ses_%d", val))
+			sessionLog := Group(iterCtx, "session").Set("sessionId", fmt.Sprintf("ses_%d", val))
 
 			// Make lower-index failures finish slower than higher-index failures to verify deterministic lowest-index retention.
 			switch i {
@@ -640,11 +640,11 @@ func TestLoopRollup_BoundedConcurrencyAndDeterministicOrder(t *testing.T) {
 				return fmt.Errorf("err_%d", i)
 			case 3:
 				time.Sleep(30 * time.Millisecond)
-				WithGroupField(iterCtx, "session", "warning", "slow warning")
+				sessionLog.Set("warning", "slow warning")
 				return nil
 			case 7, 11:
 				time.Sleep(5 * time.Millisecond)
-				WithGroupField(iterCtx, "session", "warning", "fast warning")
+				sessionLog.Set("warning", "fast warning")
 				return nil
 			default:
 				time.Sleep(20 * time.Millisecond)
@@ -725,11 +725,11 @@ func TestLoopEmit_BoundedConcurrency(t *testing.T) {
 	items := []string{"ord_0", "ord_1", "ord_2", "ord_3", "ord_4", "ord_5"}
 
 	err := Run(t.Context(), "concurrent-emit", func(ctx context.Context) error {
-		WithGroupField(ctx, "actor", "requestorId", "usr_admin")
+		Group(ctx, "actor").Set("requestorId", "usr_admin")
 		return LoopEmitWithOptions(ctx, "emit-item", items, LoopOptions{
 			Concurrency: 3,
 		}, func(iterCtx context.Context, i int, orderID string) error {
-			WithGroupField(iterCtx, "request", "orderId", orderID)
+			Group(iterCtx, "request").Set("orderId", orderID)
 			time.Sleep(10 * time.Millisecond)
 			if i == 4 {
 				return errors.New("delivery timeout")

@@ -230,7 +230,7 @@ func TestGo_ParentBagSnapshotted(t *testing.T) {
 	lines := captureBackground(t, func() {
 		parentCtx := NewContext(context.Background())
 		WithField(parentCtx, "actor_id", "u1")
-		WithGroupFields(parentCtx, "campaign", map[string]any{"id": "c1"})
+		Group(parentCtx, "campaign").Fields(Fields{"id": "c1"})
 
 		Go(parentCtx, "child-go", func(ctx context.Context) error {
 			wg.Done()
@@ -331,7 +331,7 @@ func TestGo_RecoversPanic_SetsResult(t *testing.T) {
 func TestBackground_ErrorLogLevel(t *testing.T) {
 	lines := captureBackground(t, func() {
 		_ = Run(t.Context(), "error-job", func(ctx context.Context) error {
-			WithGroupFields(ctx, "error", Fields{"msg": "something broke"})
+			Group(ctx, "error").Fields(Fields{"msg": "something broke"})
 			return nil
 		})
 	})
@@ -343,7 +343,7 @@ func TestBackground_ErrorLogLevel(t *testing.T) {
 func TestBackground_WarningLevel(t *testing.T) {
 	lines := captureBackground(t, func() {
 		_ = Run(t.Context(), "warn-job", func(ctx context.Context) error {
-			WithGroupFields(ctx, "warning", Fields{"msg": "something is fishy"})
+			Group(ctx, "warning").Fields(Fields{"msg": "something is fishy"})
 			return nil
 		})
 	})
@@ -356,7 +356,7 @@ func TestBackground_ErrorTakesPrecedenceOverWarning(t *testing.T) {
 	lines := captureBackground(t, func() {
 		_ = Run(t.Context(), "both-job", func(ctx context.Context) error {
 			WithField(ctx, "warning", "minor issue")
-			WithGroupFields(ctx, "error", Fields{"msg": "major issue"})
+			Group(ctx, "error").Fields(Fields{"msg": "major issue"})
 			return nil
 		})
 	})

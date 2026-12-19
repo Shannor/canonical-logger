@@ -22,7 +22,7 @@ func ExampleNewPrettyJSONHandler() {
 	slog.SetDefault(slog.New(handler))
 
 	_ = clog.Run(context.Background(), "create-campaign", func(ctx context.Context) error {
-		clog.WithGroupField(ctx, "request", "campaignId", "cmp_99")
+		clog.Group(ctx, "request").Set("campaignId", "cmp_99")
 		return nil
 	})
 
@@ -102,7 +102,7 @@ func ExampleLoopRollup() {
 
 	items := []string{"itm_1", "itm_2", "itm_3"}
 	_ = clog.LoopRollup(ctx, "catalogService.syncItem", items, func(iterCtx context.Context, i int, itemID string) error {
-		clog.WithGroupField(iterCtx, "item", "itemId", itemID)
+		clog.Group(iterCtx, "item").Set("itemId", itemID)
 		if i == 1 {
 			return errors.New("lock timeout")
 		}
@@ -154,7 +154,7 @@ func ExampleLoopEmit() {
 
 	items := []string{"wh_1", "wh_2"}
 	_ = clog.LoopEmit(context.Background(), "send-webhook", items, func(iterCtx context.Context, i int, id string) error {
-		clog.WithGroupField(iterCtx, "request", "webhookId", id)
+		clog.Group(iterCtx, "request").Set("webhookId", id)
 		return nil
 	})
 
@@ -175,6 +175,38 @@ func ExampleLoopEmit() {
 	//   "index": 1,
 	//   "request": {
 	//     "webhookId": "wh_2"
+	//   }
+	// }
+}
+
+func ExampleGroup() {
+	handler := clog.NewPrettyJSONHandler(os.Stdout, &slog.HandlerOptions{
+		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+			if len(groups) == 0 && (a.Key == slog.TimeKey || a.Key == "latency") {
+				return slog.Attr{}
+			}
+			return a
+		},
+	}).WithNoColor(true)
+	slog.SetDefault(slog.New(handler))
+
+	_ = clog.Run(context.Background(), "start-sessions", func(ctx context.Context) error {
+		sessionLog := clog.Group(ctx, "session")
+		sessionLog.Group("create").Fields(clog.Fields{
+			"requestedCount": 3,
+		})
+		return nil
+	})
+
+	// Output:
+	// {
+	//   "level": "INFO",
+	//   "message": "start-sessions-success",
+	//   "job": "start-sessions",
+	//   "session": {
+	//     "create": {
+	//       "requestedCount": 3
+	//     }
 	//   }
 	// }
 }

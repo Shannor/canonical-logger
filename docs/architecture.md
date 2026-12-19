@@ -20,7 +20,7 @@ Traditional application logging treats logging as an **immediate side effect**: 
 | Concept                     | `canonical-logger` (`clog`) Mechanism                                              | Behavior                                                                                                             |
 |:----------------------------|:-----------------------------------------------------------------------------------|:---------------------------------------------------------------------------------------------------------------------|
 | **Open Unit of Work**       | `ctx := clog.NewContext(ctx)`                                                      | Attaches a fresh, thread-safe `*FieldBag` to `ctx`.                                                                  |
-| **Accumulate Context**      | `clog.WithGroupFields(ctx, "orderService.checkout", ...)`                          | Enriches layer-owned namespaces in memory without premature emission.                                                |
+| **Accumulate Context**      | `clog.Group(ctx, "orderService.checkout").Fields(...)`                             | Enriches layer-owned namespaces in memory without premature emission.                                                |
 | **Outcome Boundary**        | `clog.Run(ctx, "checkout-order", func(ctx) error)` (and `RunValue`, `HTTPHandler`) | Derives `<event>-success` (`err == nil`) or `<event>-failure` (`err != nil` or panic) from the return value.         |
 | **Failure Preservation**    | `DefaultErrorFormatter` + `bag.Attrs()`                                            | Populates the `"error"` group while keeping all prior `actor`, `request`, service, and DAO fields intact.            |
 | **Sticky Failure**          | Internal outcome state on `FieldBag`                                               | Once a failure or `"error"` group is recorded, a later `nil` return cannot downgrade the unit of work to `-success`. |
@@ -33,7 +33,7 @@ Traditional application logging treats logging as an **immediate side effect**: 
 1. **Open (`clog.NewContext`)**:
    - Transport middleware (`net/http`, Gin, or gRPC interceptors) or a boundary runner (`Run`, `RunFunc`, `Go`) initializes a fresh, mutex-guarded `*FieldBag` on `context.Context`.
    - If no `FieldBag` is present in `ctx` when `clog.Run` is called, `Run` opens one and flushes the canonical log line when `fn` returns. If no `FieldBag` is present when `clog.With*` is called directly, it is a safe no-op, so domain services remain decoupled from transport setup in unit tests.
-2. **Accumulate (`clog.WithGroupFields`, `clog.WithGroupAttrs`, etc.)**:
+2. **Accumulate (`clog.Group`, `clog.WithFields`, `clog.WithAttrs`)**:
    - Each architectural layer writes to its owned namespace (`actor`, `request`, `<service>.<method>`, `<dao>.<method>`).
    - Values are held in memory inside the `FieldBag` and converted to `[]slog.Attr` only once at emission time.
 3. **Record Outcome (`clog.Run`, `clog.RunValue`, `clog.HTTPHandler`)**:
@@ -48,7 +48,7 @@ Traditional application logging treats logging as an **immediate side effect**: 
 `clog` deliberately omits ad-hoc emission functions (`clog.Info`, `clog.Error`) so application layers cannot bypass the Unit of Work model:
 - **Process lifecycle events** outside a Unit of Work (server startup, listening port, graceful shutdown signals) use standard `slog.Info` / `slog.Error` directly, which routes through the `clog.NewJSONHandler` or `clog.NewConsoleHandler` installed on `slog.SetDefault`.
 - **One-off synchronous operations** (such as startup migrations) use `clog.Run(ctx, name, fn)` to open, record, and emit a self-contained Unit of Work.
-- **In-flight diagnostics** inside a request or task are attached to the active `FieldBag` via `clog.WithGroupField(s)` rather than emitted as separate log lines.
+- **In-flight diagnostics** inside a request or task are attached to the active `FieldBag` via `clog.Group` rather than emitted as separate log lines.
 
 ---
 
@@ -61,7 +61,7 @@ github.com/Shannor/canonical-logger (Pure Go Standard Library)
 ├── clog.go                 # Extended log levels, NewJSONHandler, NewPrettyJSONHandler, GCPReplaceAttr
 ├── sampling.go             # LevelSampler, SamplingHandler, SampleEvaluator
 ├── console_handler.go      # Colorized human-readable ConsoleHandler for local development
-├── fieldbag.go             # Thread-safe FieldBag, ContextResolver port, WithField(s)/WithAttrs helpers
+├── fieldbag.go             # Thread-safe FieldBag, Group/GroupScope, ContextResolver port, WithField(s)/WithAttrs helpers
 ├── result.go               # Run, RunValue, HTTPHandler, LoopRollup, LoopEmit, ErrorFormatter
 └── background.go           # Detached goroutines (Go) and zero-arg closures (RunFunc)
 ```

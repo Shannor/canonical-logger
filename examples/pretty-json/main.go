@@ -41,11 +41,11 @@ func main() {
 func runSampleWorkloads(ctx context.Context) {
 	// 1. Successful Unit of Work across Boundary, Service, and DAO layers
 	_ = clog.Run(ctx, "create-campaign", func(ctx context.Context) error {
-		clog.WithGroupFields(ctx, "actor", clog.Fields{
+		clog.Group(ctx, "actor").Fields(clog.Fields{
 			"requestorId": "usr_42",
 			"isAdmin":     true,
 		})
-		clog.WithGroupFields(ctx, "request", clog.Fields{
+		clog.Group(ctx, "request").Fields(clog.Fields{
 			"name":       "Spring Launch",
 			"recipients": 250,
 		})
@@ -60,10 +60,10 @@ func runSampleWorkloads(ctx context.Context) {
 
 	// 2. Failed Unit of Work preserving accumulated context and error group
 	_ = clog.Run(ctx, "charge-card", func(ctx context.Context) error {
-		clog.WithGroupFields(ctx, "actor", clog.Fields{
+		clog.Group(ctx, "actor").Fields(clog.Fields{
 			"requestorId": "usr_99",
 		})
-		clog.WithGroupFields(ctx, "request", clog.Fields{
+		clog.Group(ctx, "request").Fields(clog.Fields{
 			"orderId":  "ord_778",
 			"amountCt": 4999,
 		})
@@ -78,7 +78,7 @@ func createCampaignService(ctx context.Context) (string, error) {
 		return "", fmt.Errorf("campaignService.Create: %w", err)
 	}
 
-	clog.WithGroupFields(ctx, "campaignService.create", clog.Fields{
+	clog.Group(ctx, "campaignService.create").Fields(clog.Fields{
 		"campaignId": campaignID,
 		"status":     "scheduled",
 	})
@@ -86,7 +86,7 @@ func createCampaignService(ctx context.Context) (string, error) {
 }
 
 func insertCampaignDAO(ctx context.Context, campaignID string) error {
-	clog.WithGroupFields(ctx, "campaignDAO.insert", clog.Fields{
+	clog.Group(ctx, "campaignDAO.insert").Fields(clog.Fields{
 		"campaignId": campaignID,
 		"table":      "campaigns",
 		"durationMs": 3,
@@ -95,7 +95,7 @@ func insertCampaignDAO(ctx context.Context, campaignID string) error {
 }
 
 func chargeCardService(ctx context.Context, orderID string) error {
-	clog.WithGroupFields(ctx, "billingService.charge", clog.Fields{
+	clog.Group(ctx, "billingService.charge").Fields(clog.Fields{
 		"orderId":  orderID,
 		"provider": "stripe",
 	})
@@ -109,13 +109,13 @@ func runBatchWithRollup(ctx context.Context) {
 	}
 
 	_ = clog.Run(ctx, "sync-catalog-batch", func(ctx context.Context) error {
-		clog.WithGroupField(ctx, "actor", "requestorId", "usr_batch_worker")
-		clog.WithGroupField(ctx, "request", "batchSize", len(items))
+		clog.Group(ctx, "actor").Set("requestorId", "usr_batch_worker")
+		clog.Group(ctx, "request").Set("batchSize", len(items))
 
 		return clog.LoopRollupWithOptions(ctx, "catalogService.syncItem", items, clog.LoopOptions{
 			MaxFailures: 2,
 		}, func(iterCtx context.Context, i int, itemID string) error {
-			clog.WithGroupField(iterCtx, "item", "itemId", itemID)
+			clog.Group(iterCtx, "item").Set("itemId", itemID)
 			if i == 14 || i == 52 || i == 89 {
 				return fmt.Errorf("catalogDAO.Upsert: %w", errors.New("lock timeout"))
 			}
@@ -128,10 +128,10 @@ func runBatchWithEmit(ctx context.Context) {
 	items := []string{"itm_0", "itm_1", "itm_2", "itm_3", "itm_4", "itm_5", "itm_6", "itm_7"}
 
 	_ = clog.Run(ctx, "dispatch-webhooks", func(ctx context.Context) error {
-		clog.WithGroupField(ctx, "actor", "requestorId", "usr_webhook_dispatcher")
+		clog.Group(ctx, "actor").Set("requestorId", "usr_webhook_dispatcher")
 
 		return clog.LoopEmit(ctx, "send-webhook", items, func(iterCtx context.Context, i int, itemID string) error {
-			clog.WithGroupField(iterCtx, "request", "itemId", itemID)
+			clog.Group(iterCtx, "request").Set("itemId", itemID)
 			if i == 3 || i == 7 || i == 2 || i == 5 {
 				return errors.New("webhook endpoint returned 503")
 			}

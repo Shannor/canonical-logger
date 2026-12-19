@@ -76,7 +76,7 @@ func TestNewPrettyJSONHandler_ColorByDefault(t *testing.T) {
 	slog.SetDefault(slog.New(h))
 
 	err := Run(t.Context(), "charge-card", func(ctx context.Context) error {
-		WithGroupFields(ctx, "request", Fields{
+		Group(ctx, "request").Fields(Fields{
 			"orderId":  "ord_900",
 			"amountCt": 2500,
 			"isRetry":  true,
@@ -103,19 +103,19 @@ func TestNewPrettyJSONHandler_CanonicalWideEvent(t *testing.T) {
 	slog.SetDefault(logger)
 
 	err := Run(t.Context(), "create-campaign", func(ctx context.Context) error {
-		WithGroupFields(ctx, "actor", Fields{
+		Group(ctx, "actor").Fields(Fields{
 			"requestorId": "usr_101",
 			"isAdmin":     true,
 		})
-		WithGroupFields(ctx, "request", Fields{
+		Group(ctx, "request").Fields(Fields{
 			"campaignId": "cmp_202",
 			"recipients": 42,
 		})
-		WithGroupFields(ctx, "campaignService.create", Fields{
+		Group(ctx, "campaignService.create").Fields(Fields{
 			"campaignId": "cmp_202",
 			"status":     "scheduled",
 		})
-		WithGroupFields(ctx, "campaignDAO.insert", Fields{
+		Group(ctx, "campaignDAO.insert").Fields(Fields{
 			"table":      "campaigns",
 			"durationMs": 5,
 		})
@@ -147,7 +147,7 @@ func TestNewPrettyJSONHandler_FailureOutput(t *testing.T) {
 	slog.SetDefault(slog.New(h))
 
 	err := Run(t.Context(), "charge-card", func(ctx context.Context) error {
-		WithGroupFields(ctx, "request", Fields{
+		Group(ctx, "request").Fields(Fields{
 			"orderId": "ord_900",
 		})
 		return errors.New("billingService.Charge: card declined")
