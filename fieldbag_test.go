@@ -277,6 +277,17 @@ func TestFieldBag_Snapshot_IsCopy(t *testing.T) {
 	assert.Equal(t, "u1", got["id"])
 }
 
+func TestFieldBag_SnapshotLeavesCallerSlicesOpaque(t *testing.T) {
+	ctx := NewContext(t.Context())
+	items := []Fields{{}}
+	items[0]["relatedItems"] = items
+	Group(ctx, "job.sync").Set("items", items)
+
+	snapshot := BagFromContext(ctx).snapshot()
+	stored := snapshot["job"].(Fields)["sync"].(Fields)["items"].([]Fields)
+	assert.Same(t, &items[0], &stored[0])
+}
+
 // --- Nested sub-group tests ---
 
 func TestFieldBag_NestedGroup_TwoLevels(t *testing.T) {
@@ -531,7 +542,7 @@ func TestStructuredWarnings_SnapshotOwnsDetails(t *testing.T) {
 	fields["cause"].(Fields)["category"] = "modified"
 
 	snap := bag.snapshot()
-	entries := snap["warnings"].([]Fields)
+	entries := snap["warnings"].(warningEntries)
 	entries[0]["cause"].(Fields)["category"] = "modified"
 	WithWarning(ctx, "responseWasTruncated", nil)
 
@@ -555,7 +566,7 @@ func TestStructuredWarnings_ConcurrentAppends(t *testing.T) {
 	wg.Wait()
 
 	bag := BagFromContext(ctx)
-	entries := bag.getGroup("job.sync")["warnings"].([]Fields)
+	entries := bag.getGroup("job.sync")["warnings"].(warningEntries)
 	assert.Len(t, entries, attempts)
 	indices := make([]int64, 0, attempts)
 	for _, entry := range entries {

@@ -49,6 +49,8 @@ When both warnings are recorded, the single JSON event includes these fields:
 
 Each call appends to the scope’s `warnings` array. Reserve that key in scopes using these helpers. If a later error reaches the boundary, the event is logged at `ERROR` with the `-failure` suffix, and any collected warnings stay on the event. Custom adapters can use [`bag.HasWarning()`](./adapters/README.md#2-the-4-step-middleware-lifecycle) when deciding the final severity.
 
+`clog.NewJSONHandler` and `clog.NewPrettyJSONHandler` apply `ReplaceAttr` to warning details using the owning group path. The same redaction rule can cover a field whether it appears directly in the group or inside its warning list.
+
 ---
 
 ## Architecture Decision Records

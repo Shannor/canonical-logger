@@ -56,15 +56,15 @@ const maxGroupDepth = 3
 // Groups support dot-separated paths (e.g. "db.getCampaignById") for nesting
 // up to maxGroupDepth levels deep.
 type FieldBag struct {
-	mu                sync.Mutex
-	root              Root
-	groups            Groups
-	message           string
-	logger            *slog.Logger
-	parent            *FieldBag
-	childEmitted      bool
-	warned            bool
-	hasParentSnapshot bool
+	mu             sync.Mutex
+	root           Root
+	groups         Groups
+	message        string
+	logger         *slog.Logger
+	parent         *FieldBag
+	parentSnapshot Fields
+	childEmitted   bool
+	warned         bool
 
 	// outcome tracks the boundary result recorded by Run so failures are sticky.
 	outcome outcome
@@ -169,7 +169,7 @@ func (b *FieldBag) ensureParts(parts []string) Groups {
 	return current
 }
 
-// deepCopyMap recursively copies nested maps and lists of field maps.
+// deepCopyMap recursively copies nested maps and library-owned warning lists.
 func deepCopyMap(src Root) Root {
 	out := make(Root, len(src))
 	for k, v := range src {
@@ -182,15 +182,10 @@ func copyFieldValue(value any) any {
 	switch value := value.(type) {
 	case Fields:
 		return deepCopyMap(value)
-	case []Fields:
-		if value == nil {
-			return value
-		}
-		out := make([]Fields, len(value))
-		for i, fields := range value {
-			if fields != nil {
-				out[i] = deepCopyMap(fields)
-			}
+	case warningEntries:
+		out := make(warningEntries, len(value))
+		for i, entry := range value {
+			out[i] = deepCopyMap(entry)
 		}
 		return out
 	default:
@@ -304,15 +299,44 @@ func (b *FieldBag) setGroupMany(group string, fields Fields) {
 	maps.Copy(target, fields)
 }
 
-// setParentSnapshot takes ownership of the detached snapshot used for correlation.
+// setParentSnapshot stores a detached, read-only snapshot for correlation.
 func (b *FieldBag) setParentSnapshot(snapshot Fields) {
 	if len(snapshot) == 0 {
 		return
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	maps.Copy(b.ensureParts([]string{"parent"}), snapshot)
-	b.hasParentSnapshot = true
+	b.parentSnapshot = snapshot
+}
+
+// groupsWithParent overlays child fields for output and inspection. Warning
+// detection reads only the child-owned groups. Caller must hold b.mu.
+func (b *FieldBag) groupsWithParent() Groups {
+	if b.parentSnapshot == nil {
+		return b.groups
+	}
+	groups := make(Groups, len(b.groups)+1)
+	maps.Copy(groups, b.groups)
+	parentFields, _ := b.groups["parent"].(Fields)
+	groups["parent"] = mergeParentFields(b.parentSnapshot, parentFields)
+	return groups
+}
+
+func mergeParentFields(snapshot, child Fields) Fields {
+	if len(child) == 0 {
+		return snapshot
+	}
+	merged := make(Fields, len(snapshot)+len(child))
+	maps.Copy(merged, snapshot)
+	for key, value := range child {
+		if inherited, ok := snapshot[key].(Fields); ok {
+			if local, ok := value.(Fields); ok {
+				value = mergeParentFields(inherited, local)
+			}
+		}
+		merged[key] = value
+	}
+	return merged
 }
 
 // setMessage overrides the canonical log line message string.
@@ -342,8 +366,9 @@ func (b *FieldBag) Attrs() []slog.Attr {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	attrs := make([]slog.Attr, 0, len(b.root)+len(b.groups))
-	return b.appendAttrsLocked(attrs)
+	groups := b.groupsWithParent()
+	attrs := make([]slog.Attr, 0, len(b.root)+len(groups))
+	return b.appendAttrsLocked(attrs, groups)
 }
 
 func (b *FieldBag) appendAttrs(prefix []slog.Attr) []slog.Attr {
@@ -353,21 +378,22 @@ func (b *FieldBag) appendAttrs(prefix []slog.Attr) []slog.Attr {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	needed := len(b.root) + len(b.groups)
+	groups := b.groupsWithParent()
+	needed := len(b.root) + len(groups)
 	if needed == 0 {
 		return prefix
 	}
 	out := make([]slog.Attr, len(prefix), len(prefix)+needed)
 	copy(out, prefix)
-	return b.appendAttrsLocked(out)
+	return b.appendAttrsLocked(out, groups)
 }
 
-func (b *FieldBag) appendAttrsLocked(attrs []slog.Attr) []slog.Attr {
+func (b *FieldBag) appendAttrsLocked(attrs []slog.Attr, groups Groups) []slog.Attr {
 	for k, v := range b.root {
 		attrs = append(attrs, toSlogAttr(k, v))
 	}
 
-	for groupName, groupValue := range b.groups {
+	for groupName, groupValue := range groups {
 		attrs = append(attrs, toSlogAttr(groupName, groupValue))
 	}
 
@@ -655,7 +681,7 @@ func (b *FieldBag) getGroup(name string) Groups {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	current := b.groups
+	current := b.groupsWithParent()
 	rest := name
 	for {
 		part, after, found := strings.Cut(rest, ".")
@@ -687,11 +713,12 @@ func (b *FieldBag) snapshot() Root {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	out := make(Root, len(b.root)+len(b.groups))
+	groups := b.groupsWithParent()
+	out := make(Root, len(b.root)+len(groups))
 	for k, v := range b.root {
 		out[k] = copyFieldValue(v)
 	}
-	for k, v := range b.groups {
+	for k, v := range groups {
 		out[k] = copyFieldValue(v)
 	}
 	return out
@@ -708,6 +735,12 @@ func (b *FieldBag) HasGroup(name string) bool {
 	defer b.mu.Unlock()
 
 	current := b.groups
+	if b.parentSnapshot != nil {
+		first, _, _ := strings.Cut(strings.TrimLeft(name, "."), ".")
+		if first == "parent" {
+			current = b.groupsWithParent()
+		}
+	}
 	rest := name
 	for {
 		part, after, found := strings.Cut(rest, ".")
@@ -739,6 +772,8 @@ const (
 	warnings = "warnings"
 )
 
+type warningEntries []Fields
+
 // HasWarning reports whether the bag has a structured warning or a legacy
 // "warning" or "warnings" field or group. Copied parent data is correlation
 // context and does not contribute to the child's severity.
@@ -760,9 +795,6 @@ func (b *FieldBag) HasWarning() bool {
 		return true
 	}
 	for key, value := range b.groups {
-		if b.hasParentSnapshot && key == "parent" {
-			continue
-		}
 		if isWarning(key, value) {
 			return true
 		}
@@ -806,7 +838,7 @@ func (b *FieldBag) addWarning(path []string, code string, fields Fields) {
 	} else {
 		target = b.ensureParts(path)
 	}
-	entries, _ := target[warnings].([]Fields)
+	entries, _ := target[warnings].(warningEntries)
 	target[warnings] = append(entries, entry)
 	b.warned = true
 }

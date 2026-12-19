@@ -336,8 +336,10 @@ func insertIndexedSnap(snaps []indexedSnap, capLimit, idx int, snap Fields) []in
 	return snaps
 }
 
-func unwrapIndexedSnaps(snaps []indexedSnap) []Fields {
-	out := make([]Fields, len(snaps))
+type iterationSnapshots []Fields
+
+func unwrapIndexedSnaps(snaps []indexedSnap) iterationSnapshots {
+	out := make(iterationSnapshots, len(snaps))
 	for i, s := range snaps {
 		out[i] = s.snap
 	}
@@ -650,9 +652,7 @@ func LoopEmitWithOptions[T any](ctx context.Context, name string, items []T, opt
 			}
 			iterBag := BagFromContext(iterCtx)
 			iterBag.Set("index", i)
-			if len(parentSnap) > 0 {
-				iterBag.setParentSnapshot(deepCopyMap(parentSnap))
-			}
+			iterBag.setParentSnapshot(parentSnap)
 
 			iterErr := fn(iterCtx, i, item)
 			recordResult(iterCtx, name, iterErr)
@@ -706,9 +706,7 @@ func LoopEmitWithOptions[T any](ctx context.Context, name string, items []T, opt
 			}
 			iterBag := BagFromContext(iterCtx)
 			iterBag.Set("index", idx)
-			if len(parentSnap) > 0 {
-				iterBag.setParentSnapshot(deepCopyMap(parentSnap))
-			}
+			iterBag.setParentSnapshot(parentSnap)
 
 			iterErr := callIterationSafe(name, fn, iterCtx, idx, it)
 			recordResult(iterCtx, name, iterErr)

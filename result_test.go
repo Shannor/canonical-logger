@@ -53,9 +53,13 @@ func TestLoopEmit_ParentWarningsAreCorrelationContext(t *testing.T) {
 	ctx := NewContextWithLogger(t.Context(), slog.New(NewJSONHandler(&buf, nil)))
 	err := Run(ctx, "sync-items", func(ctx context.Context) error {
 		Group(ctx, "request").Warning("responseMetadataUnavailable", nil)
-		return LoopEmit(ctx, "sync-item", []string{"item-1", "item-2"}, func(ctx context.Context, i int, _ string) error {
-			if i == 1 {
+		Group(ctx, "lookup").Set("sourceId", "primary")
+		return LoopEmit(ctx, "sync-item", []string{"item-1", "item-2", "item-3"}, func(ctx context.Context, i int, _ string) error {
+			switch i {
+			case 1:
 				WithWarning(ctx, "itemMetadataUnavailable", nil)
+			case 2:
+				Group(ctx, "parent.lookup").Set("warning", "fallback used")
 			}
 			return nil
 		})
@@ -63,7 +67,7 @@ func TestLoopEmit_ParentWarningsAreCorrelationContext(t *testing.T) {
 	require.NoError(t, err)
 
 	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
-	require.Len(t, lines, 3)
+	require.Len(t, lines, 4)
 	var child Fields
 	require.NoError(t, json.Unmarshal([]byte(lines[0]), &child))
 	assert.Equal(t, "INFO", child["level"])
@@ -73,6 +77,10 @@ func TestLoopEmit_ParentWarningsAreCorrelationContext(t *testing.T) {
 	require.NoError(t, json.Unmarshal([]byte(lines[1]), &warnedChild))
 	assert.Equal(t, "WARN", warnedChild["level"])
 	assert.Equal(t, []any{Fields{"code": "itemMetadataUnavailable"}}, warnedChild["warnings"])
+	var legacyChild Fields
+	require.NoError(t, json.Unmarshal([]byte(lines[2]), &legacyChild))
+	assert.Equal(t, "WARN", legacyChild["level"])
+	assert.Equal(t, Fields{"sourceId": "primary", "warning": "fallback used"}, legacyChild["parent"].(Fields)["lookup"])
 }
 
 // TestRecordResult_NilError verifies that a nil error sets message to "{baseEvent}-success".

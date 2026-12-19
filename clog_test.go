@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"slices"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -23,6 +24,60 @@ func TestNewJSONHandler_MessageKeyReplacement(t *testing.T) {
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &m))
 	assert.Equal(t, "hello world", m["message"])
 	assert.NotContains(t, m, "msg")
+}
+
+func TestNewJSONHandler_RedactsWarningDetails(t *testing.T) {
+	var buf bytes.Buffer
+	h := NewJSONHandler(&buf, &slog.HandlerOptions{
+		ReplaceAttr: func(groups []string, a slog.Attr) slog.Attr {
+			switch {
+			case a.Key == "upstreamDetail" && slices.Equal(groups, []string{"itemService", "sync"}):
+				return slog.Attr{}
+			case a.Key == "reason" && slices.Equal(groups, []string{"itemService", "sync", "cause"}):
+				return slog.String("reason", "redacted")
+			default:
+				return a
+			}
+		},
+	})
+	ctx := NewContextWithLogger(t.Context(), slog.New(h))
+	details := Fields{
+		"upstreamDetail": "internal diagnostic text",
+		"cause":          Fields{"reason": "internal upstream message", "category": "timeout"},
+	}
+	assertRedactedWarning := func(fields Fields) {
+		t.Helper()
+		group := fields["itemService"].(Fields)["sync"].(Fields)
+		assert.Equal(t, []any{Fields{
+			"code":  "itemMetadataUnavailable",
+			"cause": Fields{"reason": "redacted", "category": "timeout"},
+		}}, group["warnings"])
+	}
+	require.NoError(t, Run(ctx, "sync-item", func(ctx context.Context) error {
+		Group(ctx, "itemService.sync").Fields(details).Warning("itemMetadataUnavailable", details)
+		return nil
+	}))
+	var line Fields
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &line))
+	ordinary := line["itemService"].(Fields)["sync"].(Fields)
+	assert.NotContains(t, ordinary, "upstreamDetail")
+	assert.Equal(t, Fields{"reason": "redacted", "category": "timeout"}, ordinary["cause"])
+	assertRedactedWarning(line)
+
+	buf.Reset()
+	require.NoError(t, Run(ctx, "sync-items", func(ctx context.Context) error {
+		return LoopRollup(ctx, "items", []int{1}, func(ctx context.Context, _ int, _ int) error {
+			Group(ctx, "itemService.sync").Warning("itemMetadataUnavailable", details)
+			return nil
+		})
+	}))
+	var rollupLine Fields
+	require.NoError(t, json.Unmarshal(buf.Bytes(), &rollupLine))
+	samples := rollupLine["items"].(Fields)["warningSamples"].([]any)
+	require.Len(t, samples, 1)
+	assertRedactedWarning(samples[0].(Fields))
+	assert.NotContains(t, buf.String(), "internal diagnostic text")
+	assert.NotContains(t, buf.String(), "internal upstream message")
 }
 
 func TestNewJSONHandler_ExtendedLevels(t *testing.T) {
