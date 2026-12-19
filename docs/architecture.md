@@ -93,7 +93,7 @@ To support these frameworks without importing them in core:
 
 Custom router and RPC middlewares (Gin, Echo, Fiber, gRPC, message consumers) inspect the accumulated `FieldBag` at the end of a request/task to determine the final `slog.Level` and emit attributes:
 - `bag.HasGroup("error")`: Escalates log severity to `slog.LevelError`.
-- `bag.HasWarning()`: Escalates log severity to `slog.LevelWarn` when a `"warning"` or `"warnings"` key/group exists.
+- `bag.HasWarning()` detects [structured warnings](./README.md#warnings-in-a-wide-event) and legacy `"warning"` or `"warnings"` fields and groups. Use it to select `slog.LevelWarn` after checking for `slog.LevelError` conditions. Copied parent context carries its warnings for correlation and the child determines its own severity.
 - `bag.Message()`: Returns the canonical event name (e.g. `"checkout-order-success"` or `"canonical-log-line"`).
 - `bag.Attrs()`: Converts all root fields and nested groups into `[]slog.Attr` using zero-reflection fast paths for primitive types, `slog.Attr`, `slog.Value`, and `slog.LogValuer`.
 

@@ -19,6 +19,62 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestRun_StructuredWarningSeverity(t *testing.T) {
+	failure := errors.New("sessions could not start")
+	for _, tt := range []struct {
+		name    string
+		err     error
+		level   string
+		message string
+	}{
+		{name: "success", level: "WARN", message: "start-sessions-success"},
+		{name: "failure", err: failure, level: "ERROR", message: "start-sessions-failure"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			ctx := NewContextWithLogger(t.Context(), slog.New(NewJSONHandler(&buf, nil)))
+			err := Run(ctx, "start-sessions", func(ctx context.Context) error {
+				WithWarning(ctx, "responseMetadataUnavailable", nil)
+				return tt.err
+			})
+			require.Equal(t, tt.err, err)
+
+			var line Fields
+			require.NoError(t, json.Unmarshal(buf.Bytes(), &line))
+			assert.Equal(t, tt.level, line["level"])
+			assert.Equal(t, tt.message, line["message"])
+			assert.Equal(t, []any{Fields{"code": "responseMetadataUnavailable"}}, line["warnings"])
+		})
+	}
+}
+
+func TestLoopEmit_ParentWarningsAreCorrelationContext(t *testing.T) {
+	var buf bytes.Buffer
+	ctx := NewContextWithLogger(t.Context(), slog.New(NewJSONHandler(&buf, nil)))
+	err := Run(ctx, "sync-items", func(ctx context.Context) error {
+		Group(ctx, "request").Warning("responseMetadataUnavailable", nil)
+		return LoopEmit(ctx, "sync-item", []string{"item-1", "item-2"}, func(ctx context.Context, i int, _ string) error {
+			if i == 1 {
+				WithWarning(ctx, "itemMetadataUnavailable", nil)
+			}
+			return nil
+		})
+	})
+	require.NoError(t, err)
+
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	require.Len(t, lines, 3)
+	var child Fields
+	require.NoError(t, json.Unmarshal([]byte(lines[0]), &child))
+	assert.Equal(t, "INFO", child["level"])
+	parent := child["parent"].(Fields)
+	assert.Equal(t, []any{Fields{"code": "responseMetadataUnavailable"}}, parent["request"].(Fields)["warnings"])
+	var warnedChild Fields
+	require.NoError(t, json.Unmarshal([]byte(lines[1]), &warnedChild))
+	assert.Equal(t, "WARN", warnedChild["level"])
+	assert.Equal(t, []any{Fields{"code": "itemMetadataUnavailable"}}, warnedChild["warnings"])
+}
+
 // TestRecordResult_NilError verifies that a nil error sets message to "{baseEvent}-success".
 func TestRecordResult_NilError(t *testing.T) {
 	ctx := NewContext(context.Background())
@@ -547,7 +603,6 @@ func TestLoopEmit_StopOnError(t *testing.T) {
 	assert.Equal(t, float64(1), summary["failed"])
 }
 
-
 func TestLoopRollup_WarningRollupEscalatesParentAndCapsSamples(t *testing.T) {
 	var buf bytes.Buffer
 	slog.SetDefault(slog.New(NewJSONHandler(&buf, nil)))
@@ -560,7 +615,10 @@ func TestLoopRollup_WarningRollupEscalatesParentAndCapsSamples(t *testing.T) {
 		}, func(iterCtx context.Context, i int, itemID string) error {
 			itemLog := Group(iterCtx, "item").Set("itemId", itemID)
 			switch i {
-			case 1, 2, 4:
+			case 1:
+				itemLog.Warning("itemMetadataUnavailable", nil)
+				return nil
+			case 2, 4:
 				itemLog.Set("warning", "incomplete upstream payload")
 				return nil
 			case 5:
@@ -592,6 +650,7 @@ func TestLoopRollup_WarningRollupEscalatesParentAndCapsSamples(t *testing.T) {
 	require.True(t, ok)
 	require.Len(t, samples, 2)
 	assert.Equal(t, float64(1), samples[0].(map[string]any)["index"])
+	assert.Equal(t, []any{Fields{"code": "itemMetadataUnavailable"}}, samples[0].(Fields)["item"].(Fields)["warnings"])
 	assert.Equal(t, float64(2), samples[1].(map[string]any)["index"])
 }
 

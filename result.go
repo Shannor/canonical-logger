@@ -651,7 +651,7 @@ func LoopEmitWithOptions[T any](ctx context.Context, name string, items []T, opt
 			iterBag := BagFromContext(iterCtx)
 			iterBag.Set("index", i)
 			if len(parentSnap) > 0 {
-				iterBag.setGroupMany("parent", deepCopyMap(parentSnap))
+				iterBag.setParentSnapshot(deepCopyMap(parentSnap))
 			}
 
 			iterErr := fn(iterCtx, i, item)
@@ -707,7 +707,7 @@ func LoopEmitWithOptions[T any](ctx context.Context, name string, items []T, opt
 			iterBag := BagFromContext(iterCtx)
 			iterBag.Set("index", idx)
 			if len(parentSnap) > 0 {
-				iterBag.setGroupMany("parent", deepCopyMap(parentSnap))
+				iterBag.setParentSnapshot(deepCopyMap(parentSnap))
 			}
 
 			iterErr := callIterationSafe(name, fn, iterCtx, idx, it)

@@ -9,6 +9,46 @@ This directory contains architectural documentation, adapter authoring guides, a
 - **[Architecture Guide (`docs/architecture.md`)](./architecture.md)**: The **Canonical Log Line / Wide Event per Unit of Work** lifecycle, module topology, zero-dependency philosophy, and Core Ports (`ContextResolver`, `ErrorFormatter`, `FieldBag` inspection).
 - **[Building Custom Adapters, Middlewares & Writers (`docs/adapters/`)](./adapters/README.md)**: Dedicated recipe files for `net/http`, Gin, `oapi-codegen` strict servers, gRPC interceptors, distributed tracing (OpenTelemetry, W3C, Sentry), and cloud SDK `io.Writer` sinks (GCP Cloud Logging).
 
+### Warnings in a wide event
+
+Use `clog.WithWarning` for a condition owned by the whole unit of work and `.Warning` on the group that handled a local problem. Pass a stable code and optional `clog.Fields`.
+
+```go
+err := clog.Run(ctx, "start-sessions", func(ctx context.Context) error {
+    log := clog.Group(ctx, "fireteamService.startSessions")
+    failedCount, err := startSessions(ctx)
+    if err != nil {
+        return err
+    }
+    if failedCount > 0 {
+        log.Warning("startingCompetitiveRankUnavailable", clog.Fields{
+            "failedCount": failedCount,
+        })
+    }
+    if err := addOptionalResponseMetadata(ctx); err != nil {
+        clog.WithWarning(ctx, "responseMetadataUnavailable", nil)
+    }
+    return nil
+})
+```
+
+When both warnings are recorded, the single JSON event includes these fields:
+
+```json
+{
+  "level": "WARN",
+  "message": "start-sessions-success",
+  "warnings": [{"code": "responseMetadataUnavailable"}],
+  "fireteamService": {
+    "startSessions": {
+      "warnings": [{"code": "startingCompetitiveRankUnavailable", "failedCount": 3}]
+    }
+  }
+}
+```
+
+Each call appends to the scope’s `warnings` array. Reserve that key in scopes using these helpers. If a later error reaches the boundary, the event is logged at `ERROR` with the `-failure` suffix, and any collected warnings stay on the event. Custom adapters can use [`bag.HasWarning()`](./adapters/README.md#2-the-4-step-middleware-lifecycle) when deciding the final severity.
+
 ---
 
 ## Architecture Decision Records

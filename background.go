@@ -71,10 +71,7 @@ func Go(parentCtx context.Context, name string, fn func(ctx context.Context) err
 		}()
 
 		// Attach parent snapshot as "parent" group for log correlation.
-		if len(parentSnap) > 0 {
-			bag := BagFromContext(ctx)
-			bag.setGroupMany("parent", parentSnap)
-		}
+		BagFromContext(ctx).setParentSnapshot(parentSnap)
 
 		_ = Run(ctx, name, fn)
 	}()

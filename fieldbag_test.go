@@ -499,6 +499,88 @@ func (s sampleLogValuer) LogValue() slog.Value {
 	return slog.GroupValue(slog.String("entityId", s.id), slog.Bool("redacted", true))
 }
 
+func TestStructuredWarnings_AppendWithinScope(t *testing.T) {
+	ctx := NewContext(t.Context())
+	bag := BagFromContext(ctx)
+	log := Group(ctx, "fireteamService.startSessions").Group("competitiveRank")
+
+	assert.Same(t, ctx, WithWarning(ctx, "responseMetadataUnavailable", nil))
+	WithWarning(ctx, "responseWasTruncated", Fields{"omittedCount": 2})
+	log.Warning("competitiveRankUnavailable", Fields{"failedCount": 3}).Set("requestedCount", 8)
+	log.Warning("rankSourceUnavailable", Fields{"source": sampleLogValuer{id: "source-1"}})
+
+	require.True(t, bag.HasWarning())
+	out := captureEvent(t, bag)
+	assert.Equal(t, []any{
+		Fields{"code": "responseMetadataUnavailable"},
+		Fields{"code": "responseWasTruncated", "omittedCount": float64(2)},
+	}, out["warnings"])
+	group := out["fireteamService"].(Fields)["startSessions"].(Fields)["competitiveRank"].(Fields)
+	assert.Equal(t, float64(8), group["requestedCount"])
+	assert.Equal(t, []any{
+		Fields{"code": "competitiveRankUnavailable", "failedCount": float64(3)},
+		Fields{"code": "rankSourceUnavailable", "source": Fields{"entityId": "source-1", "redacted": true}},
+	}, group["warnings"])
+}
+
+func TestStructuredWarnings_SnapshotOwnsDetails(t *testing.T) {
+	ctx := NewContext(t.Context())
+	bag := BagFromContext(ctx)
+	fields := Fields{"cause": Fields{"category": "timeout"}}
+	WithWarning(ctx, "primaryMembershipUnresolved", fields)
+	fields["cause"].(Fields)["category"] = "modified"
+
+	snap := bag.snapshot()
+	entries := snap["warnings"].([]Fields)
+	entries[0]["cause"].(Fields)["category"] = "modified"
+	WithWarning(ctx, "responseWasTruncated", nil)
+
+	out := captureEvent(t, bag)
+	assert.Equal(t, []any{
+		Fields{"code": "primaryMembershipUnresolved", "cause": Fields{"category": "timeout"}},
+		Fields{"code": "responseWasTruncated"},
+	}, out["warnings"])
+}
+
+func TestStructuredWarnings_ConcurrentAppends(t *testing.T) {
+	ctx := NewContext(t.Context())
+	log := Group(ctx, "job.sync")
+	const attempts = 20
+	var wg sync.WaitGroup
+	for i := range attempts {
+		wg.Go(func() {
+			log.Warning("itemMetadataUnavailable", Fields{"index": i})
+		})
+	}
+	wg.Wait()
+
+	bag := BagFromContext(ctx)
+	entries := bag.getGroup("job.sync")["warnings"].([]Fields)
+	assert.Len(t, entries, attempts)
+	indices := make([]int64, 0, attempts)
+	for _, entry := range entries {
+		indices = append(indices, entry["index"].(int64))
+	}
+	var want []int64
+	for i := range attempts {
+		want = append(want, int64(i))
+	}
+	assert.ElementsMatch(t, want, indices)
+}
+
+func TestStructuredWarnings_NoOpWithoutScopeOrCode(t *testing.T) {
+	assert.Equal(t, t.Context(), WithWarning(t.Context(), "responseWasTruncated", nil))
+	Group(t.Context(), "request").Warning("responseWasTruncated", nil)
+
+	ctx := NewContext(t.Context())
+	WithWarning(ctx, "", nil)
+	Group(ctx, "request").Warning("", nil)
+	Group(ctx, "").Warning("responseWasTruncated", nil)
+	bag := BagFromContext(ctx)
+	assert.False(t, bag.HasWarning())
+	assert.Empty(t, bag.Attrs())
+}
+
 func TestFieldBag_WithAttrsAndLogValuer(t *testing.T) {
 	ctx := NewContext(context.Background())
 	WithAttrs(ctx, slog.String("region", "us-east-1"), slog.Int("attempt", 2))

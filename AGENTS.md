@@ -110,6 +110,26 @@ Groups are emitted as nested JSON objects in the canonical log line. The followi
   - returned error -> `create-campaign-failure` (escalates log level to `ERROR` and sets `error.err`).
 - For `Go` / `RunFunc` / standalone `Run` the task name is the event name.
 
+### Warnings When Work Continues
+
+Record a warning in the branch that decides to continue after a problem worth investigating, such as starting sessions with some competitive ranks unavailable. Use `.Warning` on the group that owns the decision or `clog.WithWarning` for a condition that belongs to the whole request or job.
+
+```go
+// In startSessions, after deciding to continue without some starting ranks.
+clog.Group(ctx, "fireteamService.startSessions").Warning(
+    "startingCompetitiveRankUnavailable",
+    clog.Fields{"failedCount": failedCount},
+)
+
+// At a request or job boundary, after deciding to omit optional response metadata.
+clog.WithWarning(ctx, "responseMetadataUnavailable", nil)
+```
+
+- Use a stable code and optional `clog.Fields` with safe diagnostics such as counts, status codes, or an error category. Pass `nil` when the code is enough.
+- Each call appends to `warnings` in its scope, so reserve that key for these APIs when migrating the scope. Use the same group handle for ordinary fields and warnings.
+- A warning raises a successful event to `WARN` and keeps its `-success` suffix. Return an error when the unit of work fails. The boundary emits `ERROR` and includes any warnings already collected.
+- A routine retry or fallback that delivers the expected result can record ordinary fields at `INFO`. Use a warning if the recovery itself reveals a problem worth investigating.
+
 ### Why There Is No `DeferResult` (The Shadowing Gotcha)
 
 The old `var err error; defer clog.DeferResult(ctx, "x", &err)` pattern read the outcome from a captured variable. A nested `x, err := ...` declared a *new* `err`, the outer one stayed `nil`, and the line falsely logged **success**. `go vet` and the default `shadow` analyzer do not detect this (see `docs/adr/0002-return-value-result-flow.md`). Return-value wrappers make shadowing harmless:
