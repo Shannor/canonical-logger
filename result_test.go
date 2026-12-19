@@ -19,6 +19,81 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
+func TestRun_StructuredWarningSeverity(t *testing.T) {
+	failure := errors.New("sessions could not start")
+	for _, tt := range []struct {
+		name    string
+		err     error
+		level   string
+		message string
+	}{
+		{name: "success", level: "WARN", message: "start-sessions-success"},
+		{name: "failure", err: failure, level: "ERROR", message: "start-sessions-failure"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			ctx := NewContextWithLogger(t.Context(), slog.New(NewJSONHandler(&buf, nil)))
+			err := Run(ctx, "start-sessions", func(ctx context.Context) error {
+				WithWarning(ctx, "responseMetadataUnavailable", nil)
+				return tt.err
+			})
+			require.Equal(t, tt.err, err)
+
+			var line Fields
+			require.NoError(t, json.Unmarshal(buf.Bytes(), &line))
+			assert.Equal(t, tt.level, line["level"])
+			assert.Equal(t, tt.message, line["message"])
+			assert.Equal(t, []any{Fields{"code": "responseMetadataUnavailable"}}, line["warnings"])
+		})
+	}
+}
+
+func TestLoopEmit_ParentWarningsAreCorrelationContext(t *testing.T) {
+	var buf bytes.Buffer
+	handler := NewJSONHandler(&buf, &slog.HandlerOptions{
+		ReplaceAttr: func(groups []string, attr slog.Attr) slog.Attr {
+			if attr.Key == "upstreamDetail" && len(groups) == 1 && groups[0] == "request" {
+				return slog.Attr{}
+			}
+			return attr
+		},
+	})
+	ctx := NewContextWithLogger(t.Context(), slog.New(handler))
+	err := Run(ctx, "sync-items", func(ctx context.Context) error {
+		Group(ctx, "request").Warning("responseMetadataUnavailable", Fields{
+			"upstreamDetail": "example internal diagnostic",
+		})
+		Group(ctx, "lookup").Set("sourceId", "primary")
+		return LoopEmit(ctx, "sync-item", []string{"item-1", "item-2", "item-3"}, func(ctx context.Context, i int, _ string) error {
+			switch i {
+			case 1:
+				WithWarning(ctx, "itemMetadataUnavailable", nil)
+			case 2:
+				Group(ctx, "parent.lookup").Set("warning", "fallback used")
+			}
+			return nil
+		})
+	})
+	require.NoError(t, err)
+	assert.NotContains(t, buf.String(), "example internal diagnostic")
+
+	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
+	require.Len(t, lines, 4)
+	var child Fields
+	require.NoError(t, json.Unmarshal([]byte(lines[0]), &child))
+	assert.Equal(t, "INFO", child["level"])
+	parent := child["parent"].(Fields)
+	assert.Equal(t, []any{Fields{"code": "responseMetadataUnavailable"}}, parent["request"].(Fields)["warnings"])
+	var warnedChild Fields
+	require.NoError(t, json.Unmarshal([]byte(lines[1]), &warnedChild))
+	assert.Equal(t, "WARN", warnedChild["level"])
+	assert.Equal(t, []any{Fields{"code": "itemMetadataUnavailable"}}, warnedChild["warnings"])
+	var legacyChild Fields
+	require.NoError(t, json.Unmarshal([]byte(lines[2]), &legacyChild))
+	assert.Equal(t, "WARN", legacyChild["level"])
+	assert.Equal(t, Fields{"sourceId": "primary", "warning": "fallback used"}, legacyChild["parent"].(Fields)["lookup"])
+}
+
 // TestRecordResult_NilError verifies that a nil error sets message to "{baseEvent}-success".
 func TestRecordResult_NilError(t *testing.T) {
 	ctx := NewContext(context.Background())
@@ -547,7 +622,6 @@ func TestLoopEmit_StopOnError(t *testing.T) {
 	assert.Equal(t, float64(1), summary["failed"])
 }
 
-
 func TestLoopRollup_WarningRollupEscalatesParentAndCapsSamples(t *testing.T) {
 	var buf bytes.Buffer
 	slog.SetDefault(slog.New(NewJSONHandler(&buf, nil)))
@@ -560,7 +634,10 @@ func TestLoopRollup_WarningRollupEscalatesParentAndCapsSamples(t *testing.T) {
 		}, func(iterCtx context.Context, i int, itemID string) error {
 			itemLog := Group(iterCtx, "item").Set("itemId", itemID)
 			switch i {
-			case 1, 2, 4:
+			case 1:
+				itemLog.Warning("itemMetadataUnavailable", nil)
+				return nil
+			case 2, 4:
 				itemLog.Set("warning", "incomplete upstream payload")
 				return nil
 			case 5:
@@ -592,6 +669,7 @@ func TestLoopRollup_WarningRollupEscalatesParentAndCapsSamples(t *testing.T) {
 	require.True(t, ok)
 	require.Len(t, samples, 2)
 	assert.Equal(t, float64(1), samples[0].(map[string]any)["index"])
+	assert.Equal(t, []any{Fields{"code": "itemMetadataUnavailable"}}, samples[0].(Fields)["item"].(Fields)["warnings"])
 	assert.Equal(t, float64(2), samples[1].(map[string]any)["index"])
 }
 
@@ -631,6 +709,7 @@ func TestLoopRollup_BoundedConcurrencyAndDeterministicOrder(t *testing.T) {
 			switch i {
 			case 2:
 				time.Sleep(45 * time.Millisecond)
+				WithWarning(iterCtx, "itemMetadataUnavailable", nil)
 				return fmt.Errorf("err_%d", i)
 			case 5:
 				time.Sleep(35 * time.Millisecond)
@@ -640,7 +719,7 @@ func TestLoopRollup_BoundedConcurrencyAndDeterministicOrder(t *testing.T) {
 				return fmt.Errorf("err_%d", i)
 			case 3:
 				time.Sleep(30 * time.Millisecond)
-				sessionLog.Set("warning", "slow warning")
+				sessionLog.Warning("sessionMetadataUnavailable", nil)
 				return nil
 			case 7, 11:
 				time.Sleep(5 * time.Millisecond)
@@ -662,21 +741,25 @@ func TestLoopRollup_BoundedConcurrencyAndDeterministicOrder(t *testing.T) {
 
 	var line map[string]any
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &line))
+	assert.Equal(t, "ERROR", line["level"])
 	rollup := line["sessionService"].(map[string]any)["processSession"].(map[string]any)
 	assert.Equal(t, float64(totalItems), rollup["total"])
 	assert.Equal(t, float64(21), rollup["succeeded"])
 	assert.Equal(t, float64(3), rollup["failed"])
+	assert.Equal(t, float64(4), rollup["warned"])
 	assert.Equal(t, float64(1), rollup["omittedFailures"])
 	assert.Contains(t, rollup, "wallDurationMs")
 
 	failures := rollup["failures"].([]any)
 	require.Len(t, failures, 2)
 	assert.Equal(t, float64(2), failures[0].(map[string]any)["index"])
+	assert.Equal(t, []any{Fields{"code": "itemMetadataUnavailable"}}, failures[0].(Fields)["warnings"])
 	assert.Equal(t, float64(5), failures[1].(map[string]any)["index"])
 
 	warnSamples := rollup["warningSamples"].([]any)
 	require.Len(t, warnSamples, 2)
 	assert.Equal(t, float64(3), warnSamples[0].(map[string]any)["index"])
+	assert.Equal(t, []any{Fields{"code": "sessionMetadataUnavailable"}}, warnSamples[0].(Fields)["session"].(Fields)["warnings"])
 	assert.Equal(t, float64(7), warnSamples[1].(map[string]any)["index"])
 	assert.Equal(t, float64(1), rollup["omittedWarnings"])
 }

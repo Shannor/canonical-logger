@@ -66,7 +66,7 @@ Instead, choose the right tool based on whether you are inside a **Unit of Work*
 | :--- | :--- | :--- |
 | **1. Process lifecycle event** (no Unit of Work) | `"server listening on :8080"`, `"SIGTERM received, draining"`, `"loaded config"` | **Use standard `slog.Info` / `slog.Error` directly.** Because `slog.SetDefault` is configured with `clog.NewJSONHandler` or `clog.NewConsoleHandler` at startup, standalone `slog` calls automatically share the same JSON schema (`"message"`, `"severity"`) and console formatting. |
 | **2. One-off synchronous operation** | Running DB migrations at startup, seeding data, or executing a CLI command | **Use `clog.Run(ctx, "run-migrations", func(ctx) error { ... })`.** Opens a `FieldBag` and emits one self-contained wide event with `latency`, `-success` / `-failure`, and any fields enriched by downstream DAOs/services. |
-| **3. Inside an active request or task** | `"cache miss"`, `"rate limit near threshold"`, `"retrying provider"` | **Do not emit a separate log line.** Enrich the active Unit of Work via `clog.Group(ctx, "billingService.charge").Set("cacheHit", false)` (or add a `"warning"` field to escalate the wide event to `WARN`). |
+| **3. Inside an active request or task** | `"cache miss"`, `"rate limit near threshold"`, `"retrying provider"` | Enrich the active unit of work with `clog.Group(ctx, "billingService.charge").Set("cacheHit", false)`. Use [`clog.WithWarning` or `GroupScope.Warning`](docs/README.md#warnings-in-a-wide-event) for a problem that warrants `WARN` when work continues. |
 
 ### Layer Ownership (Recommended Convention for CRUD Backends)
 

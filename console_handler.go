@@ -481,7 +481,18 @@ func buildTreeNodes(prefix string, attrs []slog.Attr) []treeNode {
 			continue
 		}
 		if a.Value.Kind() == slog.KindAny {
-			if slice, ok := a.Value.Any().([]Fields); ok && len(slice) > 0 {
+			var slice []Fields
+			switch value := a.Value.Any().(type) {
+			case []Fields:
+				slice = value
+			case warningEntries:
+				slice = value
+			case inheritedWarnings:
+				slice = value.entries
+			case iterationSnapshots:
+				slice = value
+			}
+			if len(slice) > 0 {
 				elemAttrs := make([]slog.Attr, 0, len(slice))
 				for idx, elem := range slice {
 					elemAttrs = append(elemAttrs, buildGroupAttr(fmt.Sprintf("[%d]", idx), elem))
@@ -521,6 +532,10 @@ func buildTreeNodes(prefix string, attrs []slog.Attr) []treeNode {
 		node.groups = append(node.groups, buildTreeNodes(sg.Key, sg.Value.Group())...)
 	}
 	return []treeNode{node}
+}
+
+func (w inheritedWarnings) String() string {
+	return fmt.Sprint(w.entries)
 }
 
 func (h *ConsoleHandler) renderTreeNode(buf *bytes.Buffer, indent string, isLast, isErrGroup bool, node treeNode) {

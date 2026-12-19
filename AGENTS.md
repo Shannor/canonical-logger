@@ -110,6 +110,26 @@ Groups are emitted as nested JSON objects in the canonical log line. The followi
   - returned error -> `create-campaign-failure` (escalates log level to `ERROR` and sets `error.err`).
 - For `Go` / `RunFunc` / standalone `Run` the task name is the event name.
 
+### Warnings When Work Continues
+
+Record a warning in the branch that decides to continue after a problem worth investigating, such as starting sessions with some competitive ranks unavailable. Use `.Warning` on the group that owns the decision or `clog.WithWarning` for a condition that belongs to the whole request or job.
+
+```go
+// In startSessions, after deciding to continue without some starting ranks.
+clog.Group(ctx, "fireteamService.startSessions").Warning(
+    "startingCompetitiveRankUnavailable",
+    clog.Fields{"failedCount": failedCount},
+)
+
+// At a request or job boundary, after deciding to omit optional response metadata.
+clog.WithWarning(ctx, "responseMetadataUnavailable", nil)
+```
+
+- Use a stable code and optional `clog.Fields` with safe diagnostics such as counts, status codes, or an error category. Pass `nil` when the code is enough.
+- Each call appends to `warnings` in its scope, so reserve that key for these APIs when migrating the scope. Use the same group handle for ordinary fields and warnings.
+- A warning raises a successful event to `WARN` and keeps its `-success` suffix. Return an error when the unit of work fails. The boundary emits `ERROR` and includes any warnings already collected.
+- A routine retry or fallback that delivers the expected result can record ordinary fields at `INFO`. Use a warning if the recovery itself reveals a problem worth investigating.
+
 ### Why There Is No `DeferResult` (The Shadowing Gotcha)
 
 The old `var err error; defer clog.DeferResult(ctx, "x", &err)` pattern read the outcome from a captured variable. A nested `x, err := ...` declared a *new* `err`, the outer one stayed `nil`, and the line falsely logged **success**. `go vet` and the default `shadow` analyzer do not detect this (see `docs/adr/0002-return-value-result-flow.md`). Return-value wrappers make shadowing harmless:
@@ -257,7 +277,7 @@ func RegisterCronJobs(c *cron.Cron, svc CampaignService) {
 
 Never call `clog.Group(ctx, ...)` directly on the parent `ctx` inside a `for` loop, as each iteration will overwrite the previous iteration's keys. Instead, choose between `clog.LoopRollup` and `clog.LoopEmit`:
 
-- **Use `clog.LoopRollup` (or `clog.LoopRollupWithOptions`)** when you want **one** canonical log line for the entire request/job with $O(1)$ bounded payload size. Each iteration runs with an isolated `iterCtx`; successful iterations are rolled into summary counters (`total`, `succeeded`, `failed`, `totalDurationMs`, `maxDurationMs`) and full child `FieldBag` snapshots are retained **only for failed iterations** under `failures` (up to `MaxFailures`, default `10`):
+- **Use `clog.LoopRollup` (or `clog.LoopRollupWithOptions`)** when you want **one** canonical log line for the entire request/job with $O(1)$ bounded payload size. Each iteration runs with an isolated `iterCtx` and contributes to the summary counters. Record handled problems on `iterCtx`. The summary includes `warned` and retains capped snapshots under `warningSamples` for successful warned iterations and `failures` for failed iterations.
   ```go
   func (s campaignService) SendBatch(ctx context.Context, recipientIDs []string) error {
       return clog.LoopRollup(ctx, "campaignService.sendRecipient", recipientIDs, func(iterCtx context.Context, i int, recipientID string) error {

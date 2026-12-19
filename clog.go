@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"slices"
 	"sync"
 )
 
@@ -22,6 +23,7 @@ const (
 // NewJSONHandler creates an slog.JSONHandler with canonical logger standard options,
 // mapping the default slog message key ("msg") to "message" and rendering extended
 // levels (LevelTrace, LevelFatal, LevelPanic) as "TRACE", "FATAL", and "PANIC".
+// ReplaceAttr also visits structured warning fields at their owning group path.
 func NewJSONHandler(w io.Writer, opts *slog.HandlerOptions) *slog.JSONHandler {
 	if opts == nil {
 		opts = &slog.HandlerOptions{}
@@ -46,12 +48,91 @@ func NewJSONHandler(w io.Writer, opts *slog.HandlerOptions) *slog.JSONHandler {
 				}
 			}
 		}
-		if userReplace != nil {
-			return userReplace(groups, a)
+		if userReplace == nil {
+			return a
 		}
-		return a
+		if a.Value.Kind() == slog.KindAny {
+			switch value := a.Value.Any().(type) {
+			case warningEntries:
+				a.Value = slog.AnyValue(replaceWarningEntries(groups, value, userReplace))
+			case inheritedWarnings:
+				a.Value = slog.AnyValue(value.replaceEntries(groups, userReplace))
+			case iterationSnapshots:
+				a.Value = slog.AnyValue(replaceIterationWarnings(value, userReplace))
+			}
+		}
+		return userReplace(groups, a)
 	}
 	return slog.NewJSONHandler(w, &optsCopy)
+}
+
+func (w inheritedWarnings) MarshalJSON() ([]byte, error) {
+	return json.Marshal(w.entries)
+}
+
+func (w inheritedWarnings) replaceEntries(groups []string, replace func([]string, slog.Attr) slog.Attr) []Fields {
+	// Preserve groups added by the logger. Only omit the correlation scopes.
+	start := len(groups) - w.ownerDepth - w.parentDepth
+	if start >= 0 {
+		end := start + w.parentDepth
+		groups = slices.Concat(groups[:start], groups[end:])
+	}
+	return replaceWarningEntries(groups, w.entries, replace)
+}
+
+func replaceWarningEntries(groups []string, entries warningEntries, replace func([]string, slog.Attr) slog.Attr) []Fields {
+	// Nested paths must not append into the handler's group buffer.
+	groups = groups[:len(groups):len(groups)]
+	out := make([]Fields, len(entries))
+	for i, entry := range entries {
+		out[i] = replaceWarningFields(groups, entry, replace)
+	}
+	return out
+}
+
+func replaceWarningFields(groups []string, fields Fields, replace func([]string, slog.Attr) slog.Attr) Fields {
+	out := make(Fields, len(fields))
+	for key, value := range fields {
+		if group, ok := value.(Fields); ok {
+			children := replaceWarningFields(append(groups, key), group, replace)
+			if len(children) != 0 {
+				out[key] = children
+			}
+			continue
+		}
+		attr := toSlogAttr(key, value)
+		attr.Value = attr.Value.Resolve()
+		addWarningAttr(out, replace(groups, attr))
+	}
+	return out
+}
+
+func replaceIterationWarnings(snapshots iterationSnapshots, replace func([]string, slog.Attr) slog.Attr) []Fields {
+	out := make([]Fields, len(snapshots))
+	for i, snapshot := range snapshots {
+		out[i] = replaceSnapshotWarnings(nil, snapshot, replace)
+	}
+	return out
+}
+
+// Only descend into the field bag's groups and typed lists. Caller-provided
+// arrays retain the ordinary slog behavior for opaque values.
+func replaceSnapshotWarnings(groups []string, snapshot Fields, replace func([]string, slog.Attr) slog.Attr) Fields {
+	out := make(Fields, len(snapshot))
+	for key, value := range snapshot {
+		switch v := value.(type) {
+		case Fields:
+			value = replaceSnapshotWarnings(append(groups, key), v, replace)
+		case warningEntries:
+			value = replaceWarningEntries(groups, v, replace)
+		case inheritedWarnings:
+			value = v.replaceEntries(groups, replace)
+		case iterationSnapshots:
+			value = replaceIterationWarnings(v, replace)
+		}
+		out[key] = value
+	}
+	return out
 }
 
 // PrettyJSONHandler wraps an slog.JSONHandler to emit multi-line, indented JSON

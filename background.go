@@ -48,7 +48,7 @@ func RunFunc(name string, fn func(ctx context.Context) error) func() {
 // The canonical log line is automatically flushed when fn returns.
 func Go(parentCtx context.Context, name string, fn func(ctx context.Context) error) {
 	// Snapshot parent bag and logger before detaching; safe if parentCtx is nil.
-	parentSnap := BagFromContext(parentCtx).snapshot()
+	parentSnap := BagFromContext(parentCtx).correlationSnapshot()
 	parentLogger := rawLoggerFromContext(parentCtx)
 
 	go func() {
@@ -71,10 +71,7 @@ func Go(parentCtx context.Context, name string, fn func(ctx context.Context) err
 		}()
 
 		// Attach parent snapshot as "parent" group for log correlation.
-		if len(parentSnap) > 0 {
-			bag := BagFromContext(ctx)
-			bag.setGroupMany("parent", parentSnap)
-		}
+		BagFromContext(ctx).setParentSnapshot(parentSnap)
 
 		_ = Run(ctx, name, fn)
 	}()

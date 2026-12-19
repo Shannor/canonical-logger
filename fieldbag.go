@@ -56,13 +56,15 @@ const maxGroupDepth = 3
 // Groups support dot-separated paths (e.g. "db.getCampaignById") for nesting
 // up to maxGroupDepth levels deep.
 type FieldBag struct {
-	mu           sync.Mutex
-	root         Root
-	groups       Groups
-	message      string
-	logger       *slog.Logger
-	parent       *FieldBag
-	childEmitted bool
+	mu             sync.Mutex
+	root           Root
+	groups         Groups
+	message        string
+	logger         *slog.Logger
+	parent         *FieldBag
+	parentSnapshot Fields
+	childEmitted   bool
+	warned         bool
 
 	// outcome tracks the boundary result recorded by Run so failures are sticky.
 	outcome outcome
@@ -167,17 +169,27 @@ func (b *FieldBag) ensureParts(parts []string) Groups {
 	return current
 }
 
-// deepCopyMap recursively copies a nested map structure.
+// deepCopyMap recursively copies nested maps and library-owned warning lists.
 func deepCopyMap(src Root) Root {
 	out := make(Root, len(src))
 	for k, v := range src {
-		if m, ok := v.(Root); ok {
-			out[k] = deepCopyMap(m)
-		} else {
-			out[k] = v
-		}
+		out[k] = copyFieldValue(v)
 	}
 	return out
+}
+
+func copyFieldValue(value any) any {
+	switch value := value.(type) {
+	case Fields:
+		return deepCopyMap(value)
+	case warningEntries:
+		return value.clone()
+	case inheritedWarnings:
+		value.entries = value.entries.clone()
+		return value
+	default:
+		return value
+	}
 }
 
 // toSlogAttr converts a key-value pair into a typed slog.Attr without reflection
@@ -286,6 +298,46 @@ func (b *FieldBag) setGroupMany(group string, fields Fields) {
 	maps.Copy(target, fields)
 }
 
+// setParentSnapshot stores a detached, read-only snapshot for correlation.
+func (b *FieldBag) setParentSnapshot(snapshot Fields) {
+	if len(snapshot) == 0 {
+		return
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.parentSnapshot = snapshot
+}
+
+// groupsWithParent overlays child fields for output and inspection. Warning
+// detection reads only the child-owned groups. Caller must hold b.mu.
+func (b *FieldBag) groupsWithParent() Groups {
+	if b.parentSnapshot == nil {
+		return b.groups
+	}
+	groups := make(Groups, len(b.groups)+1)
+	maps.Copy(groups, b.groups)
+	parentFields, _ := b.groups["parent"].(Fields)
+	groups["parent"] = mergeParentFields(b.parentSnapshot, parentFields)
+	return groups
+}
+
+func mergeParentFields(snapshot, child Fields) Fields {
+	if len(child) == 0 {
+		return snapshot
+	}
+	merged := make(Fields, len(snapshot)+len(child))
+	maps.Copy(merged, snapshot)
+	for key, value := range child {
+		if inherited, ok := snapshot[key].(Fields); ok {
+			if local, ok := value.(Fields); ok {
+				value = mergeParentFields(inherited, local)
+			}
+		}
+		merged[key] = value
+	}
+	return merged
+}
+
 // setMessage overrides the canonical log line message string.
 func (b *FieldBag) setMessage(msg string) {
 	b.mu.Lock()
@@ -313,8 +365,9 @@ func (b *FieldBag) Attrs() []slog.Attr {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	attrs := make([]slog.Attr, 0, len(b.root)+len(b.groups))
-	return b.appendAttrsLocked(attrs)
+	groups := b.groupsWithParent()
+	attrs := make([]slog.Attr, 0, len(b.root)+len(groups))
+	return b.appendAttrsLocked(attrs, groups)
 }
 
 func (b *FieldBag) appendAttrs(prefix []slog.Attr) []slog.Attr {
@@ -324,21 +377,22 @@ func (b *FieldBag) appendAttrs(prefix []slog.Attr) []slog.Attr {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	needed := len(b.root) + len(b.groups)
+	groups := b.groupsWithParent()
+	needed := len(b.root) + len(groups)
 	if needed == 0 {
 		return prefix
 	}
 	out := make([]slog.Attr, len(prefix), len(prefix)+needed)
 	copy(out, prefix)
-	return b.appendAttrsLocked(out)
+	return b.appendAttrsLocked(out, groups)
 }
 
-func (b *FieldBag) appendAttrsLocked(attrs []slog.Attr) []slog.Attr {
+func (b *FieldBag) appendAttrsLocked(attrs []slog.Attr, groups Groups) []slog.Attr {
 	for k, v := range b.root {
 		attrs = append(attrs, toSlogAttr(k, v))
 	}
 
-	for groupName, groupValue := range b.groups {
+	for groupName, groupValue := range groups {
 		attrs = append(attrs, toSlogAttr(groupName, groupValue))
 	}
 
@@ -435,6 +489,19 @@ func WithFields(ctx context.Context, fields Fields) context.Context {
 		return ctx
 	}
 	bag.SetMany(fields)
+	return ctx
+}
+
+// WithWarning appends a structured warning to the root "warnings" list in the
+// active FieldBag. The code identifies the condition and fields supplies
+// optional details. A warning can raise the final log level without changing
+// the outcome.
+// The "warnings" key is reserved in scopes using this API. No-op if there is
+// no FieldBag or code is empty.
+func WithWarning(ctx context.Context, code string, fields Fields) context.Context {
+	if bag := BagFromContext(ctx); bag != nil && code != "" {
+		bag.addWarning(nil, code, fields)
+	}
 	return ctx
 }
 
@@ -552,6 +619,17 @@ func (g GroupScope) Fields(fields Fields) GroupScope {
 	return g
 }
 
+// Warning appends a structured warning to the group's "warnings" list and
+// returns g for optional chaining. The code identifies the condition and fields
+// supplies optional details. The "warnings" key is reserved in scopes using this
+// API. No-op if the scope is unbound, the path is empty, or code is empty.
+func (g GroupScope) Warning(code string, fields Fields) GroupScope {
+	if g.bag != nil && g.depth != 0 && code != "" {
+		g.bag.addWarning(g.parts[:g.depth], code, fields)
+	}
+	return g
+}
+
 // Attrs adds strongly-typed slog.Attr values to the group and returns g for optional chaining.
 // No-op if no FieldBag is bound, the group path is empty, or attrs has no non-empty keys.
 func (g GroupScope) Attrs(attrs ...slog.Attr) GroupScope {
@@ -602,7 +680,7 @@ func (b *FieldBag) getGroup(name string) Groups {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
-	current := b.groups
+	current := b.groupsWithParent()
 	rest := name
 	for {
 		part, after, found := strings.Cut(rest, ".")
@@ -634,16 +712,37 @@ func (b *FieldBag) snapshot() Root {
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	out := make(Root, len(b.root)+len(b.groups))
-	maps.Copy(out, b.root)
-	for groupName, groupValue := range b.groups {
-		if m, ok := groupValue.(Groups); ok {
-			out[groupName] = deepCopyMap(m)
-		} else {
-			out[groupName] = groupValue
-		}
+	groups := b.groupsWithParent()
+	out := make(Root, len(b.root)+len(groups))
+	for k, v := range b.root {
+		out[k] = copyFieldValue(v)
+	}
+	for k, v := range groups {
+		out[k] = copyFieldValue(v)
 	}
 	return out
+}
+
+func (b *FieldBag) correlationSnapshot() Fields {
+	snapshot := b.snapshot()
+	markInheritedWarnings(snapshot, 0)
+	return snapshot
+}
+
+// Record the added parent scope on warning lists without changing the snapshot's
+// JSON shape. Rollup samples already resolve their warnings in the item scope.
+func markInheritedWarnings(fields Fields, depth int) {
+	for key, value := range fields {
+		switch value := value.(type) {
+		case Fields:
+			markInheritedWarnings(value, depth+1)
+		case warningEntries:
+			fields[key] = inheritedWarnings{entries: value, ownerDepth: depth, parentDepth: 1}
+		case inheritedWarnings:
+			value.parentDepth++
+			fields[key] = value
+		}
+	}
 }
 
 // HasGroup reports whether the named group path exists in the FieldBag.
@@ -657,6 +756,12 @@ func (b *FieldBag) HasGroup(name string) bool {
 	defer b.mu.Unlock()
 
 	current := b.groups
+	if b.parentSnapshot != nil {
+		first, _, _ := strings.Cut(strings.TrimLeft(name, "."), ".")
+		if first == "parent" {
+			current = b.groupsWithParent()
+		}
+	}
 	rest := name
 	for {
 		part, after, found := strings.Cut(rest, ".")
@@ -688,8 +793,25 @@ const (
 	warnings = "warnings"
 )
 
-// HasWarning reports whether there is a root-level "warning(s)" field,
-// a group named "warning(s)", or any group containing a key named "warning(s)".
+type warningEntries []Fields
+
+func (entries warningEntries) clone() warningEntries {
+	out := make(warningEntries, len(entries))
+	for i, entry := range entries {
+		out[i] = deepCopyMap(entry)
+	}
+	return out
+}
+
+type inheritedWarnings struct {
+	entries     warningEntries
+	ownerDepth  int
+	parentDepth int
+}
+
+// HasWarning reports whether the bag has a structured warning or a legacy
+// "warning" or "warnings" field or group. Copied parent data is correlation
+// context and does not contribute to the child's severity.
 // Safe to call on a nil *FieldBag (returns false).
 func (b *FieldBag) HasWarning() bool {
 	if b == nil {
@@ -698,29 +820,80 @@ func (b *FieldBag) HasWarning() bool {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
+	if b.warned {
+		return true
+	}
 	if _, ok := b.root[warning]; ok {
 		return true
 	}
 	if _, ok := b.root[warnings]; ok {
 		return true
 	}
-	return hasWarningInMap(b.groups)
+	for key, value := range b.groups {
+		if isWarning(key, value) {
+			return true
+		}
+	}
+	return false
 }
 
 func (b *FieldBag) hasWarning() bool {
 	return b.HasWarning()
 }
 
-func hasWarningInMap(m Fields) bool {
-	for k, v := range m {
-		if k == warning || k == warnings {
-			return true
-		}
-		if subMap, ok := v.(Fields); ok {
-			if hasWarningInMap(subMap) {
+func isWarning(key string, value any) bool {
+	if key == warning || key == warnings {
+		return true
+	}
+	if group, ok := value.(Fields); ok {
+		for key, value := range group {
+			if isWarning(key, value) {
 				return true
 			}
 		}
 	}
 	return false
+}
+
+func (b *FieldBag) addWarning(path []string, code string, fields Fields) {
+	entry := make(Fields, len(fields)+1)
+	for key, value := range fields {
+		addWarningAttr(entry, toSlogAttr(key, value))
+	}
+	entry["code"] = code
+
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	var target Fields
+	if len(path) == 0 {
+		if b.root == nil {
+			b.root = make(Root)
+		}
+		target = b.root
+	} else {
+		target = b.ensureParts(path)
+	}
+	entries, _ := target[warnings].(warningEntries)
+	target[warnings] = append(entries, entry)
+	b.warned = true
+}
+
+// Resolve attrs before placing them in the warning array, where slog treats
+// the array as a single value and does not resolve its members.
+func addWarningAttr(fields Fields, attr slog.Attr) {
+	value := attr.Value.Resolve()
+	if value.Kind() == slog.KindGroup {
+		group := fields
+		if attr.Key != "" {
+			group = make(Fields, len(value.Group()))
+		}
+		for _, member := range value.Group() {
+			addWarningAttr(group, member)
+		}
+		if attr.Key != "" && len(group) != 0 {
+			fields[attr.Key] = group
+		}
+	} else if attr.Key != "" {
+		fields[attr.Key] = value.Any()
+	}
 }
