@@ -51,6 +51,10 @@ Each call appends to the scope’s `warnings` array. Reserve that key in scopes 
 
 `clog.NewJSONHandler` and `clog.NewPrettyJSONHandler` apply `ReplaceAttr` to warning details using the owning group path. The same redaction rule can cover a field whether it appears directly in the group or inside its warning list.
 
+Record warnings on the callback's context for `Go`, `RunFunc`, `LoopEmit`, and `LoopRollup`. `Go` and `LoopEmit` emit separate events, so copied parent warnings appear under `parent` for correlation and each child sets its own severity. The copied warnings use their original group path for redaction. `RunFunc` starts a fresh event on every invocation.
+
+`LoopRollup` includes warned iterations in the parent event. It counts each warned iteration once, retains up to `MaxWarnings` successful warning snapshots, and keeps warnings from failed iterations in their `failures` snapshots. A returned batch error gives the parent event `ERROR` precedence.
+
 ---
 
 ## Architecture Decision Records

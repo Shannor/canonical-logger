@@ -487,6 +487,8 @@ func buildTreeNodes(prefix string, attrs []slog.Attr) []treeNode {
 				slice = value
 			case warningEntries:
 				slice = value
+			case inheritedWarnings:
+				slice = value.entries
 			case iterationSnapshots:
 				slice = value
 			}
@@ -530,6 +532,10 @@ func buildTreeNodes(prefix string, attrs []slog.Attr) []treeNode {
 		node.groups = append(node.groups, buildTreeNodes(sg.Key, sg.Value.Group())...)
 	}
 	return []treeNode{node}
+}
+
+func (w inheritedWarnings) String() string {
+	return fmt.Sprint(w.entries)
 }
 
 func (h *ConsoleHandler) renderTreeNode(buf *bytes.Buffer, indent string, isLast, isErrGroup bool, node treeNode) {

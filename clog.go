@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"io"
 	"log/slog"
+	"slices"
 	"sync"
 )
 
@@ -54,6 +55,8 @@ func NewJSONHandler(w io.Writer, opts *slog.HandlerOptions) *slog.JSONHandler {
 			switch value := a.Value.Any().(type) {
 			case warningEntries:
 				a.Value = slog.AnyValue(replaceWarningEntries(groups, value, userReplace))
+			case inheritedWarnings:
+				a.Value = slog.AnyValue(value.replaceEntries(groups, userReplace))
 			case iterationSnapshots:
 				a.Value = slog.AnyValue(replaceIterationWarnings(value, userReplace))
 			}
@@ -61,6 +64,20 @@ func NewJSONHandler(w io.Writer, opts *slog.HandlerOptions) *slog.JSONHandler {
 		return userReplace(groups, a)
 	}
 	return slog.NewJSONHandler(w, &optsCopy)
+}
+
+func (w inheritedWarnings) MarshalJSON() ([]byte, error) {
+	return json.Marshal(w.entries)
+}
+
+func (w inheritedWarnings) replaceEntries(groups []string, replace func([]string, slog.Attr) slog.Attr) []Fields {
+	// Preserve groups added by the logger. Only omit the correlation scopes.
+	start := len(groups) - w.ownerDepth - w.parentDepth
+	if start >= 0 {
+		end := start + w.parentDepth
+		groups = slices.Concat(groups[:start], groups[end:])
+	}
+	return replaceWarningEntries(groups, w.entries, replace)
 }
 
 func replaceWarningEntries(groups []string, entries warningEntries, replace func([]string, slog.Attr) slog.Attr) []Fields {
@@ -108,6 +125,8 @@ func replaceSnapshotWarnings(groups []string, snapshot Fields, replace func([]st
 			value = replaceSnapshotWarnings(append(groups, key), v, replace)
 		case warningEntries:
 			value = replaceWarningEntries(groups, v, replace)
+		case inheritedWarnings:
+			value = v.replaceEntries(groups, replace)
 		case iterationSnapshots:
 			value = replaceIterationWarnings(v, replace)
 		}

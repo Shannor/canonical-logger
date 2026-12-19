@@ -277,7 +277,7 @@ func RegisterCronJobs(c *cron.Cron, svc CampaignService) {
 
 Never call `clog.Group(ctx, ...)` directly on the parent `ctx` inside a `for` loop, as each iteration will overwrite the previous iteration's keys. Instead, choose between `clog.LoopRollup` and `clog.LoopEmit`:
 
-- **Use `clog.LoopRollup` (or `clog.LoopRollupWithOptions`)** when you want **one** canonical log line for the entire request/job with $O(1)$ bounded payload size. Each iteration runs with an isolated `iterCtx`; successful iterations are rolled into summary counters (`total`, `succeeded`, `failed`, `totalDurationMs`, `maxDurationMs`) and full child `FieldBag` snapshots are retained **only for failed iterations** under `failures` (up to `MaxFailures`, default `10`):
+- **Use `clog.LoopRollup` (or `clog.LoopRollupWithOptions`)** when you want **one** canonical log line for the entire request/job with $O(1)$ bounded payload size. Each iteration runs with an isolated `iterCtx` and contributes to the summary counters. Record handled problems on `iterCtx`. The summary includes `warned` and retains capped snapshots under `warningSamples` for successful warned iterations and `failures` for failed iterations.
   ```go
   func (s campaignService) SendBatch(ctx context.Context, recipientIDs []string) error {
       return clog.LoopRollup(ctx, "campaignService.sendRecipient", recipientIDs, func(iterCtx context.Context, i int, recipientID string) error {

@@ -593,7 +593,7 @@ func LoopEmitWithOptions[T any](ctx context.Context, name string, items []T, opt
 		ctx = context.Background()
 	}
 
-	parentSnap := BagFromContext(ctx).snapshot()
+	parentSnap := BagFromContext(ctx).correlationSnapshot()
 	parentLogger := rawLoggerFromContext(ctx)
 	loopStart := time.Now()
 

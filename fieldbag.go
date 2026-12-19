@@ -183,11 +183,10 @@ func copyFieldValue(value any) any {
 	case Fields:
 		return deepCopyMap(value)
 	case warningEntries:
-		out := make(warningEntries, len(value))
-		for i, entry := range value {
-			out[i] = deepCopyMap(entry)
-		}
-		return out
+		return value.clone()
+	case inheritedWarnings:
+		value.entries = value.entries.clone()
+		return value
 	default:
 		return value
 	}
@@ -724,6 +723,28 @@ func (b *FieldBag) snapshot() Root {
 	return out
 }
 
+func (b *FieldBag) correlationSnapshot() Fields {
+	snapshot := b.snapshot()
+	markInheritedWarnings(snapshot, 0)
+	return snapshot
+}
+
+// Record the added parent scope on warning lists without changing the snapshot's
+// JSON shape. Rollup samples already resolve their warnings in the item scope.
+func markInheritedWarnings(fields Fields, depth int) {
+	for key, value := range fields {
+		switch value := value.(type) {
+		case Fields:
+			markInheritedWarnings(value, depth+1)
+		case warningEntries:
+			fields[key] = inheritedWarnings{entries: value, ownerDepth: depth, parentDepth: 1}
+		case inheritedWarnings:
+			value.parentDepth++
+			fields[key] = value
+		}
+	}
+}
+
 // HasGroup reports whether the named group path exists in the FieldBag.
 // Supports dot-separated paths (e.g. "db.getCampaignById").
 // Safe to call on a nil *FieldBag (returns false).
@@ -773,6 +794,20 @@ const (
 )
 
 type warningEntries []Fields
+
+func (entries warningEntries) clone() warningEntries {
+	out := make(warningEntries, len(entries))
+	for i, entry := range entries {
+		out[i] = deepCopyMap(entry)
+	}
+	return out
+}
+
+type inheritedWarnings struct {
+	entries     warningEntries
+	ownerDepth  int
+	parentDepth int
+}
 
 // HasWarning reports whether the bag has a structured warning or a legacy
 // "warning" or "warnings" field or group. Copied parent data is correlation

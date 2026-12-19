@@ -50,9 +50,19 @@ func TestRun_StructuredWarningSeverity(t *testing.T) {
 
 func TestLoopEmit_ParentWarningsAreCorrelationContext(t *testing.T) {
 	var buf bytes.Buffer
-	ctx := NewContextWithLogger(t.Context(), slog.New(NewJSONHandler(&buf, nil)))
+	handler := NewJSONHandler(&buf, &slog.HandlerOptions{
+		ReplaceAttr: func(groups []string, attr slog.Attr) slog.Attr {
+			if attr.Key == "upstreamDetail" && len(groups) == 1 && groups[0] == "request" {
+				return slog.Attr{}
+			}
+			return attr
+		},
+	})
+	ctx := NewContextWithLogger(t.Context(), slog.New(handler))
 	err := Run(ctx, "sync-items", func(ctx context.Context) error {
-		Group(ctx, "request").Warning("responseMetadataUnavailable", nil)
+		Group(ctx, "request").Warning("responseMetadataUnavailable", Fields{
+			"upstreamDetail": "example internal diagnostic",
+		})
 		Group(ctx, "lookup").Set("sourceId", "primary")
 		return LoopEmit(ctx, "sync-item", []string{"item-1", "item-2", "item-3"}, func(ctx context.Context, i int, _ string) error {
 			switch i {
@@ -65,6 +75,7 @@ func TestLoopEmit_ParentWarningsAreCorrelationContext(t *testing.T) {
 		})
 	})
 	require.NoError(t, err)
+	assert.NotContains(t, buf.String(), "example internal diagnostic")
 
 	lines := strings.Split(strings.TrimSpace(buf.String()), "\n")
 	require.Len(t, lines, 4)
@@ -698,6 +709,7 @@ func TestLoopRollup_BoundedConcurrencyAndDeterministicOrder(t *testing.T) {
 			switch i {
 			case 2:
 				time.Sleep(45 * time.Millisecond)
+				WithWarning(iterCtx, "itemMetadataUnavailable", nil)
 				return fmt.Errorf("err_%d", i)
 			case 5:
 				time.Sleep(35 * time.Millisecond)
@@ -707,7 +719,7 @@ func TestLoopRollup_BoundedConcurrencyAndDeterministicOrder(t *testing.T) {
 				return fmt.Errorf("err_%d", i)
 			case 3:
 				time.Sleep(30 * time.Millisecond)
-				sessionLog.Set("warning", "slow warning")
+				sessionLog.Warning("sessionMetadataUnavailable", nil)
 				return nil
 			case 7, 11:
 				time.Sleep(5 * time.Millisecond)
@@ -729,21 +741,25 @@ func TestLoopRollup_BoundedConcurrencyAndDeterministicOrder(t *testing.T) {
 
 	var line map[string]any
 	require.NoError(t, json.Unmarshal(buf.Bytes(), &line))
+	assert.Equal(t, "ERROR", line["level"])
 	rollup := line["sessionService"].(map[string]any)["processSession"].(map[string]any)
 	assert.Equal(t, float64(totalItems), rollup["total"])
 	assert.Equal(t, float64(21), rollup["succeeded"])
 	assert.Equal(t, float64(3), rollup["failed"])
+	assert.Equal(t, float64(4), rollup["warned"])
 	assert.Equal(t, float64(1), rollup["omittedFailures"])
 	assert.Contains(t, rollup, "wallDurationMs")
 
 	failures := rollup["failures"].([]any)
 	require.Len(t, failures, 2)
 	assert.Equal(t, float64(2), failures[0].(map[string]any)["index"])
+	assert.Equal(t, []any{Fields{"code": "itemMetadataUnavailable"}}, failures[0].(Fields)["warnings"])
 	assert.Equal(t, float64(5), failures[1].(map[string]any)["index"])
 
 	warnSamples := rollup["warningSamples"].([]any)
 	require.Len(t, warnSamples, 2)
 	assert.Equal(t, float64(3), warnSamples[0].(map[string]any)["index"])
+	assert.Equal(t, []any{Fields{"code": "sessionMetadataUnavailable"}}, warnSamples[0].(Fields)["session"].(Fields)["warnings"])
 	assert.Equal(t, float64(7), warnSamples[1].(map[string]any)["index"])
 	assert.Equal(t, float64(1), rollup["omittedWarnings"])
 }

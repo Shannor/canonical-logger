@@ -4,9 +4,12 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
+	"slices"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -149,6 +152,28 @@ func TestRunFunc_FieldsAppearedInCanonicalLine(t *testing.T) {
 	assert.Equal(t, float64(10), lines[0]["users_processed"])
 }
 
+func TestRunFunc_WarningsAreScopedToAnInvocation(t *testing.T) {
+	lines := captureBackground(t, func() {
+		firstRun := true
+		run := RunFunc("sync-items", func(ctx context.Context) error {
+			if firstRun {
+				WithWarning(ctx, "itemMetadataUnavailable", nil)
+				firstRun = false
+			}
+			return nil
+		})
+		run()
+		run()
+	})
+
+	require.Len(t, lines, 2)
+	assert.Equal(t, "WARN", lines[0]["level"])
+	assert.Equal(t, "sync-items-success", lines[0]["message"])
+	assert.Equal(t, []any{Fields{"code": "itemMetadataUnavailable"}}, lines[0]["warnings"])
+	assert.Equal(t, "INFO", lines[1]["level"])
+	assert.NotContains(t, lines[1], "warnings")
+}
+
 // --- Go ---
 
 func TestGo_SpawnsGoroutine(t *testing.T) {
@@ -247,6 +272,71 @@ func TestGo_ParentBagSnapshotted(t *testing.T) {
 	campaign, ok := parent["campaign"].(map[string]any)
 	require.True(t, ok)
 	assert.Equal(t, "c1", campaign["id"])
+}
+
+func TestGo_StructuredWarningsUseTheirOwningScope(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var buf bytes.Buffer
+		handler := NewJSONHandler(&buf, &slog.HandlerOptions{
+			ReplaceAttr: func(groups []string, attr slog.Attr) slog.Attr {
+				if attr.Key == "upstreamDetail" && slices.Equal(groups, []string{"worker", "request"}) {
+					return slog.Attr{}
+				}
+				return attr
+			},
+		})
+		ctx := NewContextWithLogger(t.Context(), slog.New(handler).WithGroup("worker"))
+		require.NoError(t, Run(ctx, "queue-job", func(ctx context.Context) error {
+			Group(ctx, "request").Warning("requestMetadataUnavailable", Fields{
+				"upstreamDetail": "example internal diagnostic",
+			})
+			Go(ctx, "process-job", func(ctx context.Context) error {
+				Go(ctx, "verify-job", func(context.Context) error { return nil })
+				return nil
+			})
+			Go(ctx, "retry-job", func(ctx context.Context) error {
+				WithWarning(ctx, "retryMetadataUnavailable", nil)
+				return errors.New("job failed")
+			})
+			Go(ctx, "sync-items", func(ctx context.Context) error {
+				return LoopRollupWithOptions(ctx, "items", []int{1, 2}, LoopOptions{
+					Concurrency: 2,
+					MaxWarnings: 1,
+				}, func(ctx context.Context, _ int, _ int) error {
+					WithWarning(ctx, "itemMetadataUnavailable", nil)
+					return nil
+				})
+			})
+			return nil
+		}))
+		synctest.Wait()
+
+		assert.NotContains(t, buf.String(), "example internal diagnostic")
+		lines := bytes.Split(bytes.TrimSpace(buf.Bytes()), []byte("\n"))
+		require.Len(t, lines, 5)
+		byMessage := make(map[string]Fields, len(lines))
+		for _, line := range lines {
+			var event Fields
+			require.NoError(t, json.Unmarshal(line, &event))
+			byMessage[event["message"].(string)] = event
+		}
+		assert.Equal(t, "WARN", byMessage["queue-job-success"]["level"])
+		assert.Equal(t, "INFO", byMessage["process-job-success"]["level"])
+		assert.Equal(t, "INFO", byMessage["verify-job-success"]["level"])
+		failed := byMessage["retry-job-failure"]
+		assert.Equal(t, "ERROR", failed["level"])
+		assert.Equal(t, []any{Fields{"code": "retryMetadataUnavailable"}}, failed["worker"].(Fields)["warnings"])
+		parent := byMessage["verify-job-success"]["worker"].(Fields)["parent"].(Fields)["parent"].(Fields)
+		assert.Equal(t, []any{Fields{"code": "requestMetadataUnavailable"}}, parent["request"].(Fields)["warnings"])
+		batch := byMessage["sync-items-success"]
+		assert.Equal(t, "WARN", batch["level"])
+		rollup := batch["worker"].(Fields)["items"].(Fields)
+		assert.Equal(t, float64(2), rollup["warned"])
+		assert.Equal(t, float64(1), rollup["omittedWarnings"])
+		samples := rollup["warningSamples"].([]any)
+		require.Len(t, samples, 1)
+		assert.Equal(t, []any{Fields{"code": "itemMetadataUnavailable"}}, samples[0].(Fields)["warnings"])
+	})
 }
 
 func TestGo_NilParentBag_NoParentGroup(t *testing.T) {
