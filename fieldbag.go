@@ -460,28 +460,29 @@ func WithAttrs(ctx context.Context, attrs ...slog.Attr) context.Context {
 
 // WithGroupField adds a single field to a named group in the FieldBag in the context.
 // No-op if no FieldBag is present.
+//
+// Deprecated: Use [Group] with [GroupScope.Set] instead (e.g. clog.Group(ctx, group).Set(key, value)).
+// Will be removed in a future release.
 func WithGroupField(ctx context.Context, group, key string, value any) context.Context {
-	bag := BagFromContext(ctx)
-	if bag == nil {
-		return ctx
-	}
-	bag.setGroup(group, key, value)
+	Group(ctx, group).Set(key, value)
 	return ctx
 }
 
 // WithGroupFields adds multiple fields to a named group in the FieldBag in the context.
 // No-op if no FieldBag is present.
+//
+// Deprecated: Use [Group] with [GroupScope.Fields] instead (e.g. clog.Group(ctx, group).Fields(fields)).
+// Will be removed in a future release.
 func WithGroupFields(ctx context.Context, group string, fields Fields) context.Context {
-	bag := BagFromContext(ctx)
-	if bag == nil {
-		return ctx
-	}
-	bag.setGroupMany(group, fields)
+	Group(ctx, group).Fields(fields)
 	return ctx
 }
 
 // WithGroupAttrs adds strongly-typed slog.Attr values to a named group in the FieldBag in the context.
 // No-op if no FieldBag is present.
+//
+// Deprecated: Use [Group] with [GroupScope.Attrs] instead (e.g. clog.Group(ctx, group).Attrs(attrs...)).
+// Will be removed in a future release.
 func WithGroupAttrs(ctx context.Context, group string, attrs ...slog.Attr) context.Context {
 	Group(ctx, group).Attrs(attrs...)
 	return ctx

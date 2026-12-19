@@ -17,8 +17,8 @@ For AI agents and automated coding workflows, see [AGENTS.md](AGENTS.md) for str
 - **100% Zero-Dependency Standard Library Core**: Built directly on Go's `log/slog`, `context`, and `net/http` with **zero external runtime dependencies** in `go.mod`.
 - **Composable Ports for Any Framework**: Exposes `RegisterContextResolver`, `HasGroup`, `HasWarning`, and `SetErrorFormatter` so you can wire any HTTP router (`net/http`, Gin, Echo, Fiber), OpenAPI generator (`oapi-codegen`), RPC server (gRPC), tracer, or cloud SDK (`io.Writer`) in ~25 lines of code (see [Building Custom Adapters & Writers (`docs/adapters/`)](docs/adapters/README.md)).
 - **Single Structured Event**: One log entry per request with complete operational, business, and error context.
-- **Hierarchical Groups & Scoped Handles**: Organize context cleanly using nested JSON objects with dot-separated paths up to 3 levels deep via `clog.Group(ctx, "orderService.checkout")` (zero-allocation scoped handle for multi-step methods) or one-shot `clog.WithGroupField(s)`.
-- **Strongly-Typed `slog.Attr` & `LogValuer` Support**: Fast-path `WithAttrs` and `WithGroupAttrs` helpers plus automatic `slog.LogValuer` evaluation for custom type serialization and PII redaction.
+- **Hierarchical Groups & Scoped Handles**: Organize context cleanly using nested JSON objects up to 3 levels deep via `clog.Group(ctx, "orderService.checkout")` (`.Fields`, `.Set`, `.Attrs`, `.DurationMs`, and child `.Group`).
+- **Strongly-Typed `slog.Attr` & `LogValuer` Support**: Fast-path `WithAttrs` and `Group(...).Attrs(...)` helpers plus automatic `slog.LogValuer` evaluation for custom type serialization and PII redaction.
 - **Standard `net/http` Handler Wrapper**: Built-in `HTTPHandler` compatible with Go 1.22+ `http.ServeMux`, Chi, Gorilla Mux, and any `http.Handler`.
 - **Shadow-Proof Unit-of-Work Result Tracking**: Outcomes are derived from return values via `clog.Run`, `clog.RunValue`, `clog.RunFunc`, `clog.HTTPHandler`, and `clog.Go`—ergonomically shaped like `errgroup.Go` or `db.RunInTx(ctx, func(ctx) error)`. Returning `nil` records `<event>-success`; returning an error or panicking records `<event>-failure` while preserving every field accumulated before the error, so `:=` shadowing can never log a false success. Failures are sticky.
 - **Rich Boundary Error Tracking**: Failures automatically record error details, unwrap root causes, extract `Code()` / `Category()` / `ErrorFields()` metadata via pluggable `ErrorFormatter`, and format outcome messages (`<event>-success`, `<event>-failure`).
@@ -52,7 +52,7 @@ import "github.com/Shannor/canonical-logger"
 `clog` scopes every canonical log line to a single **Unit of Work** across four phases:
 
 1. **Open Unit of Work (`NewContext`)**: Transport middleware (`net/http`, Gin, or gRPC interceptors) or a boundary runner (`Run`, `RunFunc`, `Go`) attaches a fresh, thread-safe `FieldBag` to `context.Context`.
-2. **Accumulate (`WithGroupFields` / `WithAttrs`)**: Handlers, services, and DAOs enrich their respective namespace groups as work progresses, without emitting premature log lines or passing logger instances.
+2. **Accumulate (`clog.Group` / `WithAttrs`)**: Handlers, services, and DAOs enrich their respective namespace groups as work progresses, without emitting premature log lines or passing logger instances.
 3. **Record Outcome (`Run` / `RunValue` / `HTTPHandler`)**: The boundary wrapper captures the function's returned `error`: `nil` records `<event>-success`, while a non-nil error (or panic) records `<event>-failure`, extracts structured error details via `ErrorFormatter`, and marks the failure as sticky so outer wrappers cannot downgrade it—all while preserving every field accumulated before the failure.
 4. **Emit (`LogAttrs` at Boundary Exit)**: When the outermost middleware or `Run` / `RunFunc` / `Go` boundary finishes, it inspects the finalized `FieldBag` and emits one canonical wide event.
 
@@ -66,7 +66,7 @@ Instead, choose the right tool based on whether you are inside a **Unit of Work*
 | :--- | :--- | :--- |
 | **1. Process lifecycle event** (no Unit of Work) | `"server listening on :8080"`, `"SIGTERM received, draining"`, `"loaded config"` | **Use standard `slog.Info` / `slog.Error` directly.** Because `slog.SetDefault` is configured with `clog.NewJSONHandler` or `clog.NewConsoleHandler` at startup, standalone `slog` calls automatically share the same JSON schema (`"message"`, `"severity"`) and console formatting. |
 | **2. One-off synchronous operation** | Running DB migrations at startup, seeding data, or executing a CLI command | **Use `clog.Run(ctx, "run-migrations", func(ctx) error { ... })`.** Opens a `FieldBag` and emits one self-contained wide event with `latency`, `-success` / `-failure`, and any fields enriched by downstream DAOs/services. |
-| **3. Inside an active request or task** | `"cache miss"`, `"rate limit near threshold"`, `"retrying provider"` | **Do not emit a separate log line.** Enrich the active Unit of Work via `clog.WithGroupField(ctx, "billingService.charge", "cacheHit", false)` (or add a `"warning"` field to escalate the wide event to `WARN`). |
+| **3. Inside an active request or task** | `"cache miss"`, `"rate limit near threshold"`, `"retrying provider"` | **Do not emit a separate log line.** Enrich the active Unit of Work via `clog.Group(ctx, "billingService.charge").Set("cacheHit", false)` (or add a `"warning"` field to escalate the wide event to `WARN`). |
 
 ### Layer Ownership (Recommended Convention for CRUD Backends)
 
@@ -77,9 +77,9 @@ For standard CRUD backend applications (Middleware -> Handler -> Service -> DAO)
 | Layer | Functions Permitted | Recommended Group Name | Purpose & Invariants |
 | --- | --- | --- | --- |
 | **Middleware** | Custom HTTP / router / RPC / Auth middlewares ([`docs/adapters/`](docs/adapters/README.md)) | `actor` / root | Emits transport root fields (`status`, `method`, `path`, `ip`, `latency`, `user-agent`, `traceId`, `spanId`) and identity context (`actor`). |
-| **Boundary (API / Webhooks)** | `HTTPHandler()`, `Run()`, `RunValue()`, `Group()`, `WithGroupFields()`, `WithGroupAttrs()` | `request` | Owns the canonical event name (`-success` / `-failure`), adds request input parameters & query filters (`request`). |
-| **Service Layer** | `Group()`, `WithGroupFields()`, `WithGroupField()`, `WithGroupAttrs()` | `<serviceName>.<methodName>` | Records business execution details. **MUST NOT** set event names or touch the `"error"` group. Returns standard Go errors. |
-| **DAO / DB Layer** | `Group()`, `WithGroupFields()`, `WithGroupField()`, `WithGroupAttrs()` | `<daoName>.<methodName>` or `db.<methodName>` | Records query metadata (`table`, `rowsReturned`, `durationMs`). **MUST NOT** set event names or touch `"error"`. Returns standard Go errors. |
+| **Boundary (API / Webhooks)** | `HTTPHandler()`, `Run()`, `RunValue()`, `Group()` | `request` | Owns the canonical event name (`-success` / `-failure`), adds request input parameters & query filters (`request`). |
+| **Service Layer** | `Group()` | `<serviceName>.<methodName>` | Records business execution details. **MUST NOT** set event names or touch the `"error"` group. Returns standard Go errors. |
+| **DAO / DB Layer** | `Group()` | `<daoName>.<methodName>` or `db.<methodName>` | Records query metadata (`table`, `rowsReturned`, `durationMs`). **MUST NOT** set event names or touch `"error"`. Returns standard Go errors. |
 | **Background / Cron** | `clog.Go()`, `clog.RunFunc()`, `clog.Run()` | `job` / `request` | Spawns isolated execution contexts with independent FieldBags, correlates with parent snapshots, and recovers from panics. |
 
 ---
@@ -102,7 +102,7 @@ The following group names are recommended for typical CRUD services, though you 
 
 1. **camelCase Map Keys**: All keys in `clog.Fields` MUST use **camelCase** (e.g. `"userId"`, `"orderId"`, `"rowsReturned"`, `"durationMs"`).
 2. **The `Id` Suffix**: Always use `Id` (not `ID`) in JSON string keys so search queries across entities are uniform (`"userId": userID`, `"orderId": orderID`). Go variable names remain standard Go idiom (`userID`, `orderID`).
-3. **Always Use `clog.Fields` or `slog.Attr`**: Use the package type alias `clog.Fields{...}` or strongly-typed `slog.Attr` (`WithAttrs` / `WithGroupAttrs`). Never use bare `map[string]any` or `map[any]any`.
+3. **Always Use `clog.Fields` or `slog.Attr`**: Use the package type alias `clog.Fields{...}` (`Group(...).Fields(...)` / `WithFields`) or strongly-typed `slog.Attr` (`Group(...).Attrs(...)` / `WithAttrs`). Never use bare `map[string]any` or `map[any]any`.
 4. **Zero PII Policy**: **Never log PII** (phone numbers, email addresses, full names, physical addresses). Always log entity identifiers (UUIDs, DB IDs) or implement `slog.LogValuer` to redact sensitive fields automatically.
 
 ---
@@ -178,7 +178,7 @@ func (api OrderAPI) Checkout(w http.ResponseWriter, r *http.Request) error {
     }
 
     // Enrich request group
-    clog.WithGroupFields(ctx, "request", clog.Fields{
+    clog.Group(ctx, "request").Fields(clog.Fields{
         "cartId":    req.CartID,
         "currency":  req.Currency,
         "itemCount": len(req.Items),
@@ -226,7 +226,7 @@ func (s orderService) Checkout(ctx context.Context, req CheckoutRequest) (*model
 
 ### 3. DAO Layer (Database / Storage Execution)
 
-For one-shot enrichment in a DAO method, `clog.WithGroupFields` records query metrics in `<daoName>.<methodName>` in a single call without needing a local handle (or use `clog.Group` + `.Group("step")` for multi-query transactions):
+The DAO method queries the database, records execution metrics in `<daoName>.<methodName>` via `clog.Group(...).Fields(...)`, and returns standard errors:
 
 ```go
 func (d orderDAO) CreateOrder(ctx context.Context, req CheckoutRequest) (*models.Order, error) {
@@ -239,7 +239,7 @@ func (d orderDAO) CreateOrder(ctx context.Context, req CheckoutRequest) (*models
 
     err := d.db.WithContext(ctx).Create(order).Error
 
-    clog.WithGroupFields(ctx, "orderDAO.create", clog.Fields{
+    clog.Group(ctx, "orderDAO.create").Fields(clog.Fields{
         "table":      "orders",
         "rows":       1,
         "durationMs": time.Since(start).Milliseconds(),
@@ -364,7 +364,7 @@ func main() {
 	mux := http.NewServeMux()
 
 	mux.Handle("GET /users/{id}", clog.HTTPHandler("get-user", func(w http.ResponseWriter, r *http.Request) error {
-		clog.WithGroupField(r.Context(), "request", "userId", r.PathValue("id"))
+		clog.Group(r.Context(), "request").Set("userId", r.PathValue("id"))
 		w.WriteHeader(http.StatusOK)
 		_, err := w.Write([]byte(`{"status":"ok"}`))
 		return err
@@ -410,17 +410,17 @@ clog.WithAttrs(ctx,
     slog.Int("attempt", 2),
 )
 
-// Add a single field to a nested group
-clog.WithGroupField(ctx, "actor", "userId", "usr-abc")
+// Add a single field to a group
+clog.Group(ctx, "actor").Set("userId", "usr-abc")
 
 // Add multiple fields to a group (supports dot-separated paths up to 3 levels deep)
-clog.WithGroupFields(ctx, "db.getUser", clog.Fields{
+clog.Group(ctx, "db.getUser").Fields(clog.Fields{
     "queryDurationMs": 14,
     "rows":            1,
 })
 
 // Add strongly-typed slog.Attr values to a group
-clog.WithGroupAttrs(ctx, "orderService.checkout",
+clog.Group(ctx, "orderService.checkout").Attrs(
     slog.String("orderId", "ord_123"),
     slog.Int64("durationMs", 18),
 )
@@ -567,7 +567,7 @@ c.AddFunc("@hourly", clog.RunFunc("sync-subscriptions", syncService.Sync))
 
 ## Logging Loops & Batch Operations (`LoopRollup` vs. `LoopEmit`)
 
-Calling `clog.WithGroupFields` directly inside a `for` loop overwrites the same group keys on every iteration, leaving only the last item's fields in the `FieldBag`. Conversely, attaching $N$ full child `FieldBag`s onto a parent wide event for a large batch risks exceeding log payload limits (e.g. 256 KB in GCP Cloud Logging).
+Calling `clog.Group` directly on the parent `ctx` inside a `for` loop overwrites the same group keys on every iteration, leaving only the last item's fields in the `FieldBag`. Conversely, attaching $N$ full child `FieldBag`s onto a parent wide event for a large batch risks exceeding log payload limits (e.g. 256 KB in GCP Cloud Logging).
 
 `clog` provides two explicit loop helpers so you can choose the right strategy at the call site:
 
@@ -589,7 +589,7 @@ func (s catalogService) SyncBatch(ctx context.Context, itemIDs []string) error {
         StopOnError: false, // Continue processing remaining items on error (returns errors.Join)
     }, func(iterCtx context.Context, i int, itemID string) error {
         // iterCtx has an isolated child FieldBag; fields never collide across iterations
-        clog.WithGroupField(iterCtx, "item", "itemId", itemID)
+        clog.Group(iterCtx, "item").Set("itemId", itemID)
 
         if err := s.dao.UpsertItem(iterCtx, itemID); err != nil {
             return fmt.Errorf("catalogService.SyncBatch: %w", err)
@@ -606,7 +606,7 @@ Use `LoopEmit` (or `LoopEmitWithOptions`) when each iteration should emit its ow
 ```go
 func (s webhookService) DispatchAll(ctx context.Context, deliveries []Delivery) error {
     return clog.LoopEmit(ctx, "send-webhook", deliveries, func(iterCtx context.Context, i int, d Delivery) error {
-        clog.WithGroupFields(iterCtx, "request", clog.Fields{
+        clog.Group(iterCtx, "request").Fields(clog.Fields{
             "deliveryId": d.ID,
             "targetId":   d.TargetID,
         })
@@ -645,7 +645,7 @@ Use the provided helpers in tests to inspect what fields were accumulated:
 
 ```go
 ctx := clog.NewContext(context.Background())
-clog.WithGroupField(ctx, "order", "orderId", "ord-123")
+clog.Group(ctx, "order").Set("orderId", "ord-123")
 
 bag := clog.BagFromContext(ctx)
 assert.Equal(t, "canonical-log-line", bag.Message())

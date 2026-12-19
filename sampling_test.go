@@ -120,13 +120,13 @@ func TestSamplingHandlerWithEvaluator(t *testing.T) {
 
 	// Free tier should be dropped
 	freeCtx := NewContext(context.Background())
-	WithGroupField(freeCtx, "actor", "tier", "free")
+	Group(freeCtx, "actor").Set("tier", "free")
 	logger.InfoContext(freeCtx, "free request")
 	assert.Empty(t, buf.String())
 
 	// Premium tier should be sampled
 	premiumCtx := NewContext(context.Background())
-	WithGroupField(premiumCtx, "actor", "tier", "premium")
+	Group(premiumCtx, "actor").Set("tier", "premium")
 	logger.InfoContext(premiumCtx, "premium request")
 	assert.Contains(t, buf.String(), "premium request")
 
@@ -150,7 +150,7 @@ func TestSamplingHandler_ParentAlwaysEmittedWhenChildSampled(t *testing.T) {
 		items := []string{"itm_0", "itm_1", "itm_2", "itm_3"}
 		_ = Run(t.Context(), "parent-batch", func(ctx context.Context) error {
 			return LoopEmit(ctx, "child-item", items, func(iterCtx context.Context, i int, item string) error {
-				WithGroupField(iterCtx, "request", "itemId", item)
+				Group(iterCtx, "request").Set("itemId", item)
 				return nil
 			})
 		})

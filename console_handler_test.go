@@ -21,10 +21,10 @@ func TestConsoleHandler_BasicAndCanonicalGroups(t *testing.T) {
 
 	ctx := NewContext(context.Background())
 	WithField(ctx, "status", 200)
-	WithGroupFields(ctx, "actor", Fields{
+	Group(ctx, "actor").Fields(Fields{
 		"requestorId": "usr_123",
 	})
-	WithGroupField(ctx, "db.queryOrders", "rows", 5)
+	Group(ctx, "db.queryOrders").Set("rows", 5)
 	recordResult(ctx, "list-orders", nil)
 
 	bag := BagFromContext(ctx)
@@ -95,11 +95,11 @@ func TestConsoleHandler_TreeFormat_NoColor(t *testing.T) {
 
 	ctx := NewContext(t.Context())
 	WithField(ctx, "status", 201)
-	WithGroupAttrs(ctx, "actor",
+	Group(ctx, "actor").Attrs(
 		slog.String("requestorId", "usr_42"),
 		slog.Bool("isAdmin", true),
 	)
-	WithGroupAttrs(ctx, "campaignService.create",
+	Group(ctx, "campaignService.create").Attrs(
 		slog.String("campaignId", "cmp_1001"),
 		slog.String("status", "scheduled"),
 	)
@@ -127,7 +127,7 @@ func TestConsoleHandler_TreeFormat_ColorAndErrors(t *testing.T) {
 	logger := slog.New(h)
 
 	ctx := NewContext(t.Context())
-	WithGroupField(ctx, "request", "orderId", "ord_778")
+	Group(ctx, "request").Set("orderId", "ord_778")
 	recordResult(ctx, "charge-card", errors.New("insufficient funds"))
 
 	bag := BagFromContext(ctx)
@@ -148,7 +148,7 @@ func TestConsoleHandler_TreeFormat_RendersLoopRollupFailuresSlice(t *testing.T) 
 	items := []string{"itm_0", "itm_1", "itm_2"}
 	_ = Run(t.Context(), "sync-items", func(ctx context.Context) error {
 		return LoopRollup(ctx, "catalogService.sync", items, func(iterCtx context.Context, i int, itemID string) error {
-			WithGroupField(iterCtx, "item", "itemId", itemID)
+			Group(iterCtx, "item").Set("itemId", itemID)
 			if i == 1 {
 				return errors.New("db timeout")
 			}

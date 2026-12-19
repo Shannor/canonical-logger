@@ -460,7 +460,7 @@ func LoopRollupWithOptions[T any](ctx context.Context, name string, items []T, o
 				summary["omittedWarnings"] = nonFailedWarnings - len(warningSnaps)
 			}
 		}
-		WithGroupFields(ctx, name, summary)
+		Group(ctx, name).Fields(summary)
 	}()
 
 	recordOutcome := func(i int, iterCtx context.Context, iterBag *FieldBag, iterDuration time.Duration, iterErr error) bool {
@@ -616,7 +616,7 @@ func LoopEmitWithOptions[T any](ctx context.Context, name string, items []T, opt
 		if opts.Concurrency > 1 {
 			summary["wallDurationMs"] = time.Since(loopStart).Milliseconds()
 		}
-		WithGroupFields(ctx, name, summary)
+		Group(ctx, name).Fields(summary)
 	}()
 
 	recordEmitOutcome := func(i int, iterBag *FieldBag, iterDuration time.Duration, iterErr error) bool {

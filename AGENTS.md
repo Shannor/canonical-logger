@@ -23,7 +23,7 @@ Rather than scattering multiple `log.Info()` or `log.Debug()` side effects acros
 `clog` intentionally provides no `clog.Info()` or `clog.Error()` point-logging functions so inner layers cannot scatter ad-hoc log lines during a request:
 1. **Process Lifecycle Events (No Unit of Work)**: For startup/shutdown logs in `main()` (e.g. `"server listening on :8080"`, `"SIGTERM received"`), call standard `slog.Info()` / `slog.Error()` directly. They automatically use the `clog.NewJSONHandler` or `clog.NewConsoleHandler` configured on `slog.SetDefault`.
 2. **One-Off Synchronous Tasks**: For standalone operations like startup migrations or CLI commands, wrap them in `clog.Run(ctx, "startup-migrations", func(ctx context.Context) error { ... })` to open a `FieldBag` and automatically flush a single wide event with latency and outcome on return.
-3. **Inside an Active Request or Background Task**: **NEVER** call `slog.Info()` / `slog.Warn()` / `slog.Error()` inside handlers, services, or DAOs. Always attach fields to the active `FieldBag` via `clog.Group()` or `clog.WithGroupFields()` / `clog.WithGroupField()`.
+3. **Inside an Active Request or Background Task**: **NEVER** call `slog.Info()` / `slog.Warn()` / `slog.Error()` inside handlers, services, or DAOs. Always attach fields to the active `FieldBag` via `clog.Group(ctx, "<group>")` (`.Fields()`, `.Set()`, `.Attrs()`). *(Legacy `WithGroupFields`, `WithGroupField`, and `WithGroupAttrs` are deprecated and scheduled for removal.)*
 
 ---
 
@@ -36,9 +36,9 @@ The table below shows the **recommended convention for standard CRUD backend app
 | Layer | Functions Permitted | Recommended Group Name | Responsibilities |
 | --- | --- | --- | --- |
 | **Middleware** | Custom HTTP / router / trace / Auth middlewares ([`docs/adapters/`](docs/adapters/README.md)) | `actor` / root fields | Emits root HTTP metadata (`status`, `method`, `path`, `ip`, `latency`, `user-agent`, `traceId`, `spanId`) and identity context (`actor`). |
-| **Boundary (API / Webhook Handlers)** | `HTTPHandler()`, `Run()`, `RunValue()`, `Group()`, `WithGroupFields()`, `WithGroupAttrs()` | `request` | Owns the event name (`-success` / `-failure`), captures request payload metadata and query filters (`request`). |
-| **Service Layer** | `Group()`, `WithGroupFields()`, `WithGroupField()`, `WithGroupAttrs()` | `<serviceName>.<methodName>` | Records business execution details. MUST NOT set event names or populate the `"error"` group. Returns standard Go errors. |
-| **DAO / DB Layer** | `Group()`, `WithGroupFields()`, `WithGroupField()`, `WithGroupAttrs()` | `<daoName>.<methodName>` or `db.<methodName>` | Records query metadata (`table`, `rowsReturned`, `durationMs`). MUST NOT set event names or populate `"error"`. Returns standard Go errors. |
+| **Boundary (API / Webhook Handlers)** | `HTTPHandler()`, `Run()`, `RunValue()`, `Group()` | `request` | Owns the event name (`-success` / `-failure`), captures request payload metadata and query filters (`request`). |
+| **Service Layer** | `Group()` | `<serviceName>.<methodName>` | Records business execution details. MUST NOT set event names or populate the `"error"` group. Returns standard Go errors. |
+| **DAO / DB Layer** | `Group()` | `<daoName>.<methodName>` or `db.<methodName>` | Records query metadata (`table`, `rowsReturned`, `durationMs`). MUST NOT set event names or populate `"error"`. Returns standard Go errors. |
 | **Background / Cron** | `clog.Go()`, `clog.RunFunc()`, `clog.Run()` | `job` / `request` | Spawns isolated contexts with fresh FieldBags, correlates with parent snapshots, and handles panic recovery. |
 
 ---
@@ -63,7 +63,7 @@ Groups are emitted as nested JSON objects in the canonical log line. The followi
   - The map key in `clog.Fields` MUST use `Id`:
     ```go
     // CORRECT
-    clog.WithGroupFields(ctx, "campaignService.get", clog.Fields{
+    clog.Group(ctx, "campaignService.get").Fields(clog.Fields{
         "campaignId": campaignID,
         "userId":     userID,
     })
@@ -73,7 +73,7 @@ Groups are emitted as nested JSON objects in the canonical log line. The followi
     "campaignID":  campaignID,
     "CampaignId":  campaignID,
     ```
-- **Always Use `clog.Fields`**: Never use bare `map[string]any` or `map[any]any` when calling `GroupScope.Fields()`, `clog.WithGroupFields()`, or `clog.WithFields()`.
+- **Always Use `clog.Fields`**: Never use bare `map[string]any` or `map[any]any` when calling `GroupScope.Fields()` or `clog.WithFields()`.
 - **Zero PII Policy**: **NEVER log PII** (Personally Identifiable Information). This includes phone numbers, email addresses, full names, or physical addresses. Always use entity IDs (UUIDs, DB keys).
 
 ---
@@ -83,7 +83,7 @@ Groups are emitted as nested JSON objects in the canonical log line. The followi
 ### Error Ownership Rules
 
 - Inner layers (Service & DAO) MUST NOT manually populate the `"error"` group.
-  - **FORBIDDEN**: `clog.Group(ctx, "error")`, `clog.WithGroupFields(ctx, "error", ...)`, or `clog.WithGroupField(ctx, "error", "err", err.Error())`.
+  - **FORBIDDEN**: `clog.Group(ctx, "error")` (or deprecated `clog.WithGroupFields(ctx, "error", ...)` / `clog.WithGroupField(ctx, "error", ...)`).
 - If an inner layer needs to attach context to an error, it wraps it using standard Go formatting:
   ```go
   return fmt.Errorf("campaignService.Create: failed to persist campaign: %w", err)
@@ -147,7 +147,7 @@ func (api CampaignAPI) CreateCampaign(c *gin.Context) {
         }
 
         // Enrich "request" group with payload metadata
-        clog.WithGroupFields(ctx, "request", clog.Fields{
+        clog.Group(ctx, "request").Fields(clog.Fields{
             "name":       req.Name,
             "recipients": len(req.RecipientIDs),
         })
@@ -203,14 +203,14 @@ func (s campaignService) Create(ctx context.Context, req CreateCampaignRequest) 
 
 ### 3. DAO Layer (Database / Storage Execution)
 
-For one-shot enrichment in a simple DAO method, use `clog.WithGroupFields` directly (or bind `clog.Group` when recording multiple queries/sub-groups via `txLog.Group("step")`):
+Use `clog.Group(ctx, "<daoName>.<methodName>").Fields(clog.Fields{...})` for one-shot query metrics (or bind `txLog := clog.Group(...)` when recording multiple queries/child groups via `txLog.Group("step")`):
 
 ```go
 func (d campaignDAO) Insert(ctx context.Context, c *models.Campaign) error {
     start := time.Now()
     err := d.db.WithContext(ctx).Create(c).Error
 
-    clog.WithGroupFields(ctx, "campaignDAO.insert", clog.Fields{
+    clog.Group(ctx, "campaignDAO.insert").Fields(clog.Fields{
         "table":      "campaigns",
         "durationMs": time.Since(start).Milliseconds(),
     })
@@ -230,7 +230,7 @@ When spawning asynchronous background tasks from an HTTP request or worker:
 func (api CampaignAPI) SendAsync(c *gin.Context) {
     _ = clog.Run(c.Request.Context(), "queue-campaign-send", func(ctx context.Context) error {
         campaignID := c.Param("id")
-        clog.WithGroupField(ctx, "request", "campaignId", campaignID)
+        clog.Group(ctx, "request").Set("campaignId", campaignID)
 
         // Spawns a detached goroutine with its own FieldBag and canonical line,
         // panic recovery, and a copy of the parent bag in a "parent" group.
@@ -255,13 +255,13 @@ func RegisterCronJobs(c *cron.Cron, svc CampaignService) {
 
 ### 6. Loops & Batch Operations (`clog.LoopRollup` vs. `clog.LoopEmit`)
 
-Never call `clog.Group(ctx, ...)` or `clog.WithGroupFields(ctx, ...)` directly on the parent `ctx` inside a `for` loop, as each iteration will overwrite the previous iteration's keys. Instead, choose between `clog.LoopRollup` and `clog.LoopEmit`:
+Never call `clog.Group(ctx, ...)` directly on the parent `ctx` inside a `for` loop, as each iteration will overwrite the previous iteration's keys. Instead, choose between `clog.LoopRollup` and `clog.LoopEmit`:
 
 - **Use `clog.LoopRollup` (or `clog.LoopRollupWithOptions`)** when you want **one** canonical log line for the entire request/job with $O(1)$ bounded payload size. Each iteration runs with an isolated `iterCtx`; successful iterations are rolled into summary counters (`total`, `succeeded`, `failed`, `totalDurationMs`, `maxDurationMs`) and full child `FieldBag` snapshots are retained **only for failed iterations** under `failures` (up to `MaxFailures`, default `10`):
   ```go
   func (s campaignService) SendBatch(ctx context.Context, recipientIDs []string) error {
       return clog.LoopRollup(ctx, "campaignService.sendRecipient", recipientIDs, func(iterCtx context.Context, i int, recipientID string) error {
-          clog.WithGroupField(iterCtx, "recipient", "recipientId", recipientID)
+          clog.Group(iterCtx, "recipient").Set("recipientId", recipientID)
           return s.provider.Send(iterCtx, recipientID)
       })
   }
@@ -270,7 +270,7 @@ Never call `clog.Group(ctx, ...)` or `clog.WithGroupFields(ctx, ...)` directly o
   ```go
   func (s webhookService) DispatchBatch(ctx context.Context, webhookIDs []string) error {
       return clog.LoopEmit(ctx, "dispatch-webhook-item", webhookIDs, func(iterCtx context.Context, i int, webhookID string) error {
-          clog.WithGroupField(iterCtx, "request", "webhookId", webhookID)
+          clog.Group(iterCtx, "request").Set("webhookId", webhookID)
           return s.deliver(iterCtx, webhookID)
       })
   }
@@ -285,7 +285,7 @@ Before completing any task that modifies or adds logging code, verify the follow
 - [ ] **Boundary Layer Ownership**: Only API handlers, background tasks, and cron functions record results, via exactly one wrapper (`HTTPHandler`, `Run`, `RunValue`, `RunFunc`, `Go`).
 - [ ] **Return-Value Results**: Every error path inside a wrapper `return`s the error. No error path writes a failure response and then returns `nil`.
 - [ ] **No Ad-Hoc `slog` Calls in Request/Task Paths**: Handlers, services, and DAOs do NOT call `slog.Info`, `slog.Warn`, or `slog.Error` during a Unit of Work; `slog.*` is reserved for process lifecycle events (`main()` startup/shutdown).
-- [ ] **No Error Grouping in Inner Layers**: Services and DAOs do NOT call `clog.Group(ctx, "error")` or `clog.WithGroupFields(ctx, "error", ...)`. They return wrapped Go errors.
+- [ ] **No Error Grouping in Inner Layers**: Services and DAOs do NOT call `clog.Group(ctx, "error")` (or deprecated `clog.WithGroupFields(ctx, "error", ...)`). They return wrapped Go errors.
 - [ ] **Group Naming & Depth**:
   - Group paths do not exceed 3 dot-separated levels (e.g. `level1.level2.level3`).
   - For standard CRUD backends (unless project conventions specify otherwise): API layer uses `"request"`, service methods use `"<serviceName>.<methodName>"`, and DAO methods use `"<daoName>.<methodName>"` or `"db.<methodName>"`.

@@ -322,7 +322,7 @@ Handlers then contain only business logic, and every outcome comes from the retu
 
 ```go
 func (s Server) GetUserById(ctx context.Context, req api.GetUserByIdRequestObject) (api.GetUserByIdResponseObject, error) {
-	clog.WithGroupField(ctx, "request", "userId", req.Id)
+	clog.Group(ctx, "request").Set("userId", req.Id)
 
 	user, err := s.users.Get(ctx, req.Id)
 	if errors.Is(err, ErrNotFound) {

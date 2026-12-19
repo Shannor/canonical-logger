@@ -62,7 +62,7 @@ func UnaryServerInterceptor() grpc.UnaryServerInterceptor {
 ```go
 func (s *UserServer) GetUser(ctx context.Context, req *pb.GetUserRequest) (*pb.User, error) {
 	return clog.RunValue(ctx, "get-user", func(ctx context.Context) (*pb.User, error) {
-		clog.WithGroupField(ctx, "request", "userId", req.GetId())
+		clog.Group(ctx, "request").Set("userId", req.GetId())
 		return s.userService.Get(ctx, req.GetId())
 	})
 }
