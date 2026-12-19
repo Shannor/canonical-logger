@@ -128,6 +128,10 @@ func (b *FieldBag) ensurePath(path string) Groups {
 }
 
 func splitGroupPath(path string) (parts [maxGroupDepth]string, depth uint8) {
+	return appendGroupParts(parts, 0, path)
+}
+
+func appendGroupParts(parts [maxGroupDepth]string, depth uint8, path string) ([maxGroupDepth]string, uint8) {
 	rest := path
 	for depth < maxGroupDepth {
 		part, after, found := strings.Cut(rest, ".")
@@ -496,17 +500,13 @@ type GroupScope struct {
 //
 // Binding is lazy: no group object is created in the FieldBag until a field is written,
 // so an early return before any write never emits an empty group. If ctx carries no
-// FieldBag or group has no non-empty segments, all methods on the returned GroupScope
-// are safe no-ops.
+// FieldBag, all methods on the returned GroupScope are safe no-ops.
 func Group(ctx context.Context, group string) GroupScope {
 	bag := BagFromContext(ctx)
 	if bag == nil {
 		return GroupScope{}
 	}
 	parts, depth := splitGroupPath(group)
-	if depth == 0 {
-		return GroupScope{}
-	}
 	return GroupScope{
 		bag:   bag,
 		parts: parts,
@@ -514,10 +514,21 @@ func Group(ctx context.Context, group string) GroupScope {
 	}
 }
 
-// Set adds a single field to the group and returns g for optional chaining.
+// Group returns a derived GroupScope nested under g by appending the dot-separated
+// segments in group (capped at 3 total levels) without modifying g.
 // No-op if no FieldBag is bound.
+func (g GroupScope) Group(group string) GroupScope {
+	if g.bag == nil || group == "" || g.depth >= maxGroupDepth {
+		return g
+	}
+	g.parts, g.depth = appendGroupParts(g.parts, g.depth, group)
+	return g
+}
+
+// Set adds a single field to the group and returns g for optional chaining.
+// No-op if no FieldBag is bound or the group path is empty.
 func (g GroupScope) Set(key string, value any) GroupScope {
-	if g.bag == nil {
+	if g.bag == nil || g.depth == 0 {
 		return g
 	}
 	g.bag.mu.Lock()
@@ -528,9 +539,9 @@ func (g GroupScope) Set(key string, value any) GroupScope {
 }
 
 // Fields adds multiple fields to the group and returns g for optional chaining.
-// No-op if no FieldBag is bound or fields is empty.
+// No-op if no FieldBag is bound, the group path is empty, or fields is empty.
 func (g GroupScope) Fields(fields Fields) GroupScope {
-	if g.bag == nil || len(fields) == 0 {
+	if g.bag == nil || g.depth == 0 || len(fields) == 0 {
 		return g
 	}
 	g.bag.mu.Lock()
@@ -541,9 +552,9 @@ func (g GroupScope) Fields(fields Fields) GroupScope {
 }
 
 // Attrs adds strongly-typed slog.Attr values to the group and returns g for optional chaining.
-// No-op if no FieldBag is bound or attrs has no non-empty keys.
+// No-op if no FieldBag is bound, the group path is empty, or attrs has no non-empty keys.
 func (g GroupScope) Attrs(attrs ...slog.Attr) GroupScope {
-	if g.bag == nil || len(attrs) == 0 {
+	if g.bag == nil || g.depth == 0 || len(attrs) == 0 {
 		return g
 	}
 	g.bag.mu.Lock()
@@ -561,9 +572,9 @@ func (g GroupScope) Attrs(attrs ...slog.Attr) GroupScope {
 }
 
 // DurationMs records elapsed milliseconds since start under the "durationMs" key
-// and returns g for optional chaining. No-op if no FieldBag is bound.
+// and returns g for optional chaining. No-op if no FieldBag is bound or the group path is empty.
 func (g GroupScope) DurationMs(start time.Time) GroupScope {
-	if g.bag == nil {
+	if g.bag == nil || g.depth == 0 {
 		return g
 	}
 	return g.Set("durationMs", time.Since(start).Milliseconds())

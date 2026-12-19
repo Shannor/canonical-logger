@@ -170,15 +170,17 @@ func (api CampaignAPI) CreateCampaign(c *gin.Context) {
 
 ### 2. Service Layer (Business Execution)
 
-Use `clog.Group(ctx, "<serviceName>.<methodName>")` when a method validates inputs, normalizes data, or persists results across multiple stages. Attach input context *before* early-return guards so failure wide events retain input diagnostics, and avoid declaring `const logGroup = "..."` boilerplate:
+Use `clog.Group(ctx, "<serviceName>.<methodName>")` when a method enriches its group across multiple stages (or branches into a child group via `log.Group("step")`, up to 3 total levels). Use `log.Fields(clog.Fields{...})` for multi-field blocks and `log.Set(key, val)` for single fields, attaching inputs *before* early-return guards so failure wide events retain input diagnostics without `const logGroup = "..."` boilerplate:
 
 ```go
 func (s campaignService) Create(ctx context.Context, req CreateCampaignRequest) (*models.Campaign, error) {
-    log := clog.Group(ctx, "campaignService.create").
-        Set("recipientCount", len(req.RecipientIDs))
+    log := clog.Group(ctx, "campaignService.create").Fields(clog.Fields{
+        "recipientCount": len(req.RecipientIDs),
+        "scheduled":      !req.SendAt.IsZero(),
+    })
 
     if len(req.RecipientIDs) == 0 {
-        return nil, ErrEmptyRecipients // failure log still retains recipientCount: 0
+        return nil, ErrEmptyRecipients // failure log still retains recipientCount & scheduled
     }
 
     campaign := &models.Campaign{
@@ -190,8 +192,10 @@ func (s campaignService) Create(ctx context.Context, req CreateCampaignRequest) 
         return nil, fmt.Errorf("campaignService.Create: %w", err)
     }
 
-    log.Set("campaignId", campaign.ID).
-        Set("status", campaign.Status)
+    log.Fields(clog.Fields{
+        "campaignId": campaign.ID,
+        "status":     campaign.Status,
+    })
 
     return campaign, nil
 }
@@ -199,14 +203,17 @@ func (s campaignService) Create(ctx context.Context, req CreateCampaignRequest) 
 
 ### 3. DAO Layer (Database / Storage Execution)
 
+For one-shot enrichment in a simple DAO method, use `clog.WithGroupFields` directly (or bind `clog.Group` when recording multiple queries/sub-groups via `txLog.Group("step")`):
+
 ```go
 func (d campaignDAO) Insert(ctx context.Context, c *models.Campaign) error {
     start := time.Now()
     err := d.db.WithContext(ctx).Create(c).Error
 
-    clog.Group(ctx, "campaignDAO.insert").
-        Set("table", "campaigns").
-        DurationMs(start)
+    clog.WithGroupFields(ctx, "campaignDAO.insert", clog.Fields{
+        "table":      "campaigns",
+        "durationMs": time.Since(start).Milliseconds(),
+    })
 
     if err != nil {
         return fmt.Errorf("campaignDAO.Insert: %w", err)

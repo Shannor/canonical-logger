@@ -191,8 +191,10 @@ func ExampleGroup() {
 	slog.SetDefault(slog.New(handler))
 
 	_ = clog.Run(context.Background(), "start-sessions", func(ctx context.Context) error {
-		log := clog.Group(ctx, "fireteamService.startSessions")
-		log.Set("uniquePairCount", 2)
+		sessionLog := clog.Group(ctx, "session")
+		sessionLog.Group("create").Fields(clog.Fields{
+			"requestedCount": 3,
+		})
 		return nil
 	})
 
@@ -201,9 +203,9 @@ func ExampleGroup() {
 	//   "level": "INFO",
 	//   "message": "start-sessions-success",
 	//   "job": "start-sessions",
-	//   "fireteamService": {
-	//     "startSessions": {
-	//       "uniquePairCount": 2
+	//   "session": {
+	//     "create": {
+	//       "requestedCount": 3
 	//     }
 	//   }
 	// }

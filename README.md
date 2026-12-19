@@ -200,12 +200,14 @@ mux.Handle("POST /checkout", clog.HTTPHandler("checkout-order", api.Checkout))
 
 ### 2. Service Layer (Business Execution)
 
-The service method binds a zero-allocation `clog.Group` handle to `<serviceName>.<methodName>` so it can enrich inputs up front (preserving context on early error returns) and attach outputs later without repeating the group name:
+When a service method enriches its group across multiple stages, bind a zero-allocation `clog.Group` handle to `<serviceName>.<methodName>`, use `.Fields(clog.Fields{...})` for multi-field blocks (and `.Set` for single fields), and attach inputs up front so early error returns still retain diagnostic context:
 
 ```go
 func (s orderService) Checkout(ctx context.Context, req CheckoutRequest) (*models.Order, error) {
-    log := clog.Group(ctx, "orderService.checkout").
-        Set("discountApplied", req.PromoCode != "")
+    log := clog.Group(ctx, "orderService.checkout").Fields(clog.Fields{
+        "itemCount":       len(req.Items),
+        "discountApplied": req.PromoCode != "",
+    })
 
     order, err := s.dao.CreateOrder(ctx, req)
     if err != nil {
@@ -213,8 +215,10 @@ func (s orderService) Checkout(ctx context.Context, req CheckoutRequest) (*model
         return nil, fmt.Errorf("orderService.Checkout: %w", err)
     }
 
-    log.Set("orderId", order.ID).
-        Set("totalCents", order.TotalCents)
+    log.Fields(clog.Fields{
+        "orderId":    order.ID,
+        "totalCents": order.TotalCents,
+    })
 
     return order, nil
 }
@@ -222,7 +226,7 @@ func (s orderService) Checkout(ctx context.Context, req CheckoutRequest) (*model
 
 ### 3. DAO Layer (Database / Storage Execution)
 
-The DAO method queries the database, records execution metrics and elapsed time in `<daoName>.<methodName>`, and returns standard errors:
+For one-shot enrichment in a DAO method, `clog.WithGroupFields` records query metrics in `<daoName>.<methodName>` in a single call without needing a local handle (or use `clog.Group` + `.Group("step")` for multi-query transactions):
 
 ```go
 func (d orderDAO) CreateOrder(ctx context.Context, req CheckoutRequest) (*models.Order, error) {
@@ -235,10 +239,11 @@ func (d orderDAO) CreateOrder(ctx context.Context, req CheckoutRequest) (*models
 
     err := d.db.WithContext(ctx).Create(order).Error
 
-    clog.Group(ctx, "orderDAO.create").
-        Set("table", "orders").
-        Set("rows", 1).
-        DurationMs(start)
+    clog.WithGroupFields(ctx, "orderDAO.create", clog.Fields{
+        "table":      "orders",
+        "rows":       1,
+        "durationMs": time.Since(start).Milliseconds(),
+    })
 
     if err != nil {
         return nil, fmt.Errorf("orderDAO.CreateOrder: %w", err)
@@ -420,16 +425,26 @@ clog.WithGroupAttrs(ctx, "orderService.checkout",
     slog.Int64("durationMs", 18),
 )
 
-// Bind a zero-allocation GroupScope when enriching a group across multiple stages
-log := clog.Group(ctx, "fireteamService.startSessions").
-    Set("actorUserId", actorID).
-    Set("requestedCount", len(targets))
+// Bind a zero-allocation GroupScope when enriching across multiple stages or child groups
+log := clog.Group(ctx, "fireteamService.startSessions").Fields(clog.Fields{
+    "actorUserId":    actorID,
+    "requestedCount": len(targets),
+    "trackComp":      trackComp,
+})
 // ... validation & normalization ...
 log.Fields(clog.Fields{
     "uniquePairCount":  len(normalized),
     "nonSelfUserCount": nonSelfCount,
 })
-log.DurationMs(start)
+log.Set("createdCount", len(sessions))
+
+// Derive a child group from an existing GroupScope (up to 3 total levels) without re-typing the prefix
+sessionLog := clog.Group(ctx, "session")
+sessionLog.Set("actorUserId", actorID)
+sessionLog.Group("create").Fields(clog.Fields{
+    "requestedCount": len(targets),
+    "trackComp":      trackComp,
+})
 
 // Override the default canonical message ("canonical-log-line")
 clog.WithMessage(ctx, "custom-event-message")

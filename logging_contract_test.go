@@ -104,11 +104,12 @@ func TestLoggingContract_APIEquivalence(t *testing.T) {
 			Set("userId", "usr_123").
 			Set("tier", "premium")
 
-		Group(ctx, "orderService.checkout").Fields(Fields{
+		orderSvc := Group(ctx, "orderService")
+		orderSvc.Group("checkout").Fields(Fields{
 			"orderId":    "ord_789",
 			"totalCents": int64(4999),
 		})
-		Group(ctx, "orderService.validate").Attrs(slog.Bool("valid", true))
+		orderSvc.Group("validate").Attrs(slog.Bool("valid", true))
 
 		Group(ctx, "db.orders.insert").Attrs(
 			slog.String("table", "orders"),
@@ -426,7 +427,7 @@ func TestAllocations(t *testing.T) {
 			WithGroupField(bgCtx, "a.b.c", "k", "v")
 			WithAttrs(bgCtx, slog.String("k", "v"))
 			WithGroupAttrs(bgCtx, "a.b.c", slog.String("k", "v"))
-			Group(bgCtx, "a.b.c").Set("k", "v").Attrs(slog.String("k", "v")).DurationMs(now)
+			Group(bgCtx, "a.b").Group("c").Set("k", "v").Attrs(slog.String("k", "v")).DurationMs(now)
 			recordResult(bgCtx, "op", nil)
 		})
 		assert.Equal(t, float64(0), allocs, "no-op calls without FieldBag must not allocate")
@@ -434,9 +435,9 @@ func TestAllocations(t *testing.T) {
 
 	t.Run("GroupScope_ExistingPath_ZeroAllocs", func(t *testing.T) {
 		allocs := testing.AllocsPerRun(100, func() {
-			Group(ctx, "orderService.checkout").Set("orderId", "ord_789")
+			Group(ctx, "orderService").Group("checkout").Set("orderId", "ord_789")
 		})
-		assert.Equal(t, float64(0), allocs, "Group + Set on an existing dot-path must not allocate")
+		assert.Equal(t, float64(0), allocs, "Group + child Group + Set on an existing dot-path must not allocate")
 	})
 
 	t.Run("BagFromContext_Direct_ZeroAllocs", func(t *testing.T) {
